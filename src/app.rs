@@ -176,6 +176,8 @@ pub struct NotaState {
     encoding: DetectedEncoding,
     line_ending: LineEnding,
     is_dirty: bool,
+    /// Texto tal como quedó en disco (o en el borrador) tras abrir o guardar; `is_dirty` se calcula contra él.
+    saved_text: String,
     status_message: Option<String>,
     line_count: usize,
     word_count: usize,
@@ -254,6 +256,7 @@ impl NotaState {
         let content = text_editor::Content::with_text(&initial_text);
         let line_count = content.line_count();
         let word_count = count_words(&initial_text);
+        let saved_text = content.text();
 
         let state = Self {
             config,
@@ -264,6 +267,7 @@ impl NotaState {
             encoding,
             line_ending,
             is_dirty: false,
+            saved_text,
             status_message,
             line_count,
             word_count,
@@ -1255,7 +1259,7 @@ impl NotaState {
     }
 
     fn on_buffer_mutated(&mut self, text: &str) {
-        self.is_dirty = true;
+        self.is_dirty = text != self.saved_text;
         self.line_count = self.content.line_count();
         self.word_count = count_words(text);
         self.status_message = None;
@@ -1268,7 +1272,8 @@ impl NotaState {
         let mut next_content = text_editor::Content::with_text(&entry.text);
         next_content.move_to(entry.cursor);
         self.content = next_content;
-        self.on_buffer_mutated(&entry.text);
+        let text = self.content.text();
+        self.on_buffer_mutated(&text);
     }
 
     fn flush_draft_if_untitled(&mut self) {
@@ -1294,6 +1299,7 @@ impl NotaState {
         self.encoding = DetectedEncoding::Utf8;
         self.line_ending = LineEnding::Lf;
         self.is_dirty = false;
+        self.saved_text = self.content.text();
         self.line_count = self.content.line_count();
         self.word_count = 0;
         self.history.clear();
@@ -1314,6 +1320,7 @@ impl NotaState {
                 self.encoding = loaded.encoding;
                 self.line_ending = loaded.line_ending;
                 self.is_dirty = false;
+                self.saved_text = self.content.text();
                 self.history.clear();
                 self.pending_draft_at = None;
                 self.status_message = None;
@@ -1340,6 +1347,7 @@ impl NotaState {
                 self.current_path = Some(path);
                 self.encoding = final_encoding;
                 self.is_dirty = false;
+                self.saved_text = text;
                 self.pending_draft_at = None;
                 self.status_message = Some("Guardado".to_string());
                 if let Err(err) = autosave::delete_draft() {
@@ -1580,6 +1588,14 @@ mod tests {
 
         let redone = stack.redo(undone).expect("should redo burst");
         assert_eq!(redone.text, "ho");
+    }
+
+    #[test]
+    fn editor_content_roundtrips_text_for_dirty_baseline() {
+        for sample in ["", "abc", "abc\n", "uno\ndos\n\n", "  sangría\tfinal  "] {
+            let content: text_editor::Content = text_editor::Content::with_text(sample);
+            assert_eq!(content.text(), sample, "round-trip de {sample:?}");
+        }
     }
 
     #[test]
