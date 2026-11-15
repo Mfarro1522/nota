@@ -184,6 +184,8 @@ pub struct NotaState {
     history: UndoStack,
     active_menu: Option<ActiveMenu>,
     pending_action: Option<PendingAction>,
+    /// Acción que se reanuda cuando termine el diálogo «Guardar como» lanzado desde el modal de confirmación.
+    after_save: Option<PendingAction>,
     show_settings: bool,
     settings_backup: Option<Config>,
     external_theme: Option<ExternalTheme>,
@@ -274,6 +276,7 @@ impl NotaState {
             history: UndoStack::default(),
             active_menu: None,
             pending_action: None,
+            after_save: None,
             show_settings: false,
             settings_backup: None,
             external_theme,
@@ -380,7 +383,7 @@ impl NotaState {
             }
             Message::MenuNew => {
                 self.active_menu = None;
-                if self.needs_save_confirmation() {
+                if self.needs_confirmation_for(PendingAction::NewFile) {
                     self.pending_action = Some(PendingAction::NewFile);
                     Task::none()
                 } else {
@@ -390,10 +393,12 @@ impl NotaState {
             }
             Message::MenuOpen => {
                 self.active_menu = None;
-                if self.needs_save_confirmation() {
+                if self.needs_confirmation_for(PendingAction::OpenFile) {
                     self.pending_action = Some(PendingAction::OpenFile);
                     Task::none()
                 } else {
+                    // Una nota sin título sigue en el borrador: lo escribimos ya para no perder los últimos 2 s.
+                    self.flush_draft_if_untitled();
                     self.pick_file_to_open()
                 }
             }
@@ -514,7 +519,7 @@ impl NotaState {
             }
             Message::MenuExit => {
                 self.active_menu = None;
-                if self.needs_save_confirmation() {
+                if self.needs_confirmation_for(PendingAction::ExitApp) {
                     self.pending_action = Some(PendingAction::ExitApp);
                     Task::none()
                 } else {
@@ -525,7 +530,7 @@ impl NotaState {
             Message::WindowCloseRequested(id) => {
                 self.active_menu = None;
                 self.window_id = Some(id);
-                if self.needs_save_confirmation() {
+                if self.needs_confirmation_for(PendingAction::CloseWindow(id)) {
                     self.pending_action = Some(PendingAction::CloseWindow(id));
                     Task::none()
                 } else {
@@ -540,8 +545,13 @@ impl NotaState {
                 operation::focus(editor_id())
             }
             Message::FilePickedToSave(maybe_path) => {
+                let continuation = self.after_save.take();
                 if let Some(path) = maybe_path {
-                    self.write_to_path(path);
+                    if self.write_to_path(path) {
+                        if let Some(action) = continuation {
+                            return self.execute_pending_action(action);
+                        }
+                    }
                 }
                 operation::focus(editor_id())
             }
@@ -656,11 +666,15 @@ impl NotaState {
                 let Some(action) = self.pending_action else {
                     return Task::none();
                 };
-                if let Some(path) = self.current_path.clone() {
-                    if self.write_to_path(path) {
-                        self.pending_action = None;
-                        return self.execute_pending_action(action);
-                    }
+                let Some(path) = self.current_path.clone() else {
+                    // Nota sin título: pedir ruta y continuar solo si el guardado sale bien.
+                    self.pending_action = None;
+                    self.after_save = Some(action);
+                    return self.pick_file_to_save();
+                };
+                if self.write_to_path(path) {
+                    self.pending_action = None;
+                    return self.execute_pending_action(action);
                 }
                 // Si falló el guardado, mantener el documento abierto y mostrar error en barra de estado.
                 self.pending_action = None;
@@ -909,21 +923,30 @@ impl NotaState {
     }
 
     fn view_confirm_modal(&self, _pending: PendingAction) -> Element<'_, Message> {
-        let file_name = self
+        let (title, body, save_label) = match self
             .current_path
             .as_deref()
             .and_then(|p| p.file_name())
             .and_then(|n| n.to_str())
-            .unwrap_or("el archivo");
+        {
+            Some(file_name) => (
+                "Cambios sin guardar",
+                format!("¿Deseas guardar los cambios en «{file_name}» antes de continuar?"),
+                "Guardar",
+            ),
+            None => (
+                "Nota sin título",
+                "Esta nota solo existe como borrador. ¿Quieres guardarla en un archivo antes de \
+                 empezar una nueva? Si la descartas, el borrador se borrará."
+                    .to_string(),
+                "Guardar como...",
+            ),
+        };
 
         let card = container(
             column![
-                text("Cambios sin guardar").size(16),
-                text(format!(
-                    "¿Deseas guardar los cambios en «{file_name}» antes de continuar?"
-                ))
-                .size(13)
-                .color(self.palette.text_muted),
+                text(title).size(16),
+                text(body).size(13).color(self.palette.text_muted),
                 row![
                     space::horizontal(),
                     button(text("Cancelar").size(13))
@@ -934,7 +957,7 @@ impl NotaState {
                         .padding(Padding::from([7, 14]))
                         .style(theme::modal_button_style(self.palette, false, true))
                         .on_press(Message::ConfirmDiscardAndContinue),
-                    button(text("Guardar").size(13))
+                    button(text(save_label).size(13))
                         .padding(Padding::from([7, 14]))
                         .style(theme::modal_button_style(self.palette, true, false))
                         .on_press(Message::ConfirmSaveAndContinue),
@@ -1254,8 +1277,17 @@ impl NotaState {
         self.palette.text_opaque
     }
 
-    fn needs_save_confirmation(&self) -> bool {
-        self.current_path.is_some() && self.is_dirty
+    /// Indica si `action` debe pedir confirmación antes de ejecutarse.
+    ///
+    /// Con un archivo con nombre, pregunta si hay cambios sin guardar. Con una nota sin
+    /// título solo pregunta «Nuevo», porque es la única acción que borra el borrador;
+    /// abrir, cerrar y salir lo conservan en disco.
+    fn needs_confirmation_for(&self, action: PendingAction) -> bool {
+        if self.current_path.is_some() {
+            self.is_dirty
+        } else {
+            matches!(action, PendingAction::NewFile) && !self.content.text().trim().is_empty()
+        }
     }
 
     fn on_buffer_mutated(&mut self, text: &str) {
@@ -1341,6 +1373,7 @@ impl NotaState {
     }
 
     fn write_to_path(&mut self, path: PathBuf) -> bool {
+        let was_untitled = self.current_path.is_none();
         let text = self.content.text();
         match files::save_file(&path, &text, self.line_ending, self.encoding) {
             Ok(final_encoding) => {
@@ -1350,8 +1383,11 @@ impl NotaState {
                 self.saved_text = text;
                 self.pending_draft_at = None;
                 self.status_message = Some("Guardado".to_string());
-                if let Err(err) = autosave::delete_draft() {
-                    self.status_message = Some(err);
+                // El borrador pertenece a la nota sin título; guardar otro archivo no debe tocarlo.
+                if was_untitled {
+                    if let Err(err) = autosave::delete_draft() {
+                        self.status_message = Some(err);
+                    }
                 }
                 true
             }
@@ -1596,6 +1632,65 @@ mod tests {
             let content: text_editor::Content = text_editor::Content::with_text(sample);
             assert_eq!(content.text(), sample, "round-trip de {sample:?}");
         }
+    }
+
+    /// Estado sin título con texto, sin leer el borrador real del usuario.
+    fn untitled_state_with(text_value: &str) -> NotaState {
+        let missing = std::env::temp_dir().join("nota_test_no_existe_nunca.md");
+        let (mut state, _) = NotaState::boot(Config::default(), None, Some(missing));
+        state.current_path = None;
+        state.content = text_editor::Content::with_text(text_value);
+        state.saved_text = state.content.text();
+        state
+    }
+
+    #[test]
+    fn new_on_untitled_note_with_text_asks_first() {
+        let mut state = untitled_state_with("idea importante");
+        let _ = state.update(Message::MenuNew);
+        assert_eq!(state.pending_action, Some(PendingAction::NewFile));
+        assert_eq!(state.content.text(), "idea importante");
+    }
+
+    #[test]
+    fn untitled_note_only_asks_on_new() {
+        let state = untitled_state_with("algo");
+        assert!(state.needs_confirmation_for(PendingAction::NewFile));
+        assert!(!state.needs_confirmation_for(PendingAction::OpenFile));
+        assert!(!state.needs_confirmation_for(PendingAction::ExitApp));
+
+        let blank = untitled_state_with("  \n\t");
+        assert!(!blank.needs_confirmation_for(PendingAction::NewFile));
+    }
+
+    #[test]
+    fn save_from_untitled_prompt_resumes_only_after_saving() {
+        let mut state = untitled_state_with("borrador");
+        let _ = state.update(Message::MenuNew);
+        let _ = state.update(Message::ConfirmSaveAndContinue);
+        assert_eq!(state.pending_action, None);
+        assert_eq!(state.after_save, Some(PendingAction::NewFile));
+
+        // Cancelar el diálogo no debe crear la nota nueva ni borrar el texto.
+        let _ = state.update(Message::FilePickedToSave(None));
+        assert_eq!(state.after_save, None);
+        assert_eq!(state.content.text(), "borrador");
+    }
+
+    #[test]
+    fn undo_back_to_saved_text_clears_dirty() {
+        let mut state = untitled_state_with("abc");
+        state.current_path = Some(std::env::temp_dir().join("nota_test_dirty.md"));
+        let _ = state.update(Message::EditorAction(text_editor::Action::Move(
+            text_editor::Motion::DocumentEnd,
+        )));
+        let _ = state.update(Message::EditorAction(text_editor::Action::Edit(
+            text_editor::Edit::Insert('d'),
+        )));
+        assert!(state.is_dirty);
+        let _ = state.update(Message::EditUndo);
+        assert_eq!(state.content.text(), "abc");
+        assert!(!state.is_dirty);
     }
 
     #[test]
