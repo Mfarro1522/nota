@@ -7,8 +7,11 @@ Bloc de notas minimalista, privado y translúcido escrito en Rust (`iced 0.14.0`
 - Ventana con fondo translúcido (opacidad configurable, `0.85` por defecto) y texto, menús y barra de estado 100% opacos.
 - Apertura y guardado de archivos (`UTF-8`, `UTF-8 BOM` y respaldo automático `Windows-1252` / Latin-1) preservando los saltos de línea originales (`LF` / `CRLF`).
 - Ajuste de línea activado, barra de estado con codificación, líneas, palabras y opacidad actual.
+- Detecta cambios comparando con el texto guardado: si deshaces hasta lo guardado, desaparece el `*` y no pregunta al salir.
 - Confirmación al cerrar, abrir o crear nuevo documento si hay cambios sin guardar en un archivo con nombre.
-- Autoguardado con *debounce* de notas sin título en `~/.local/share/nota/borrador.txt` (se restaura al abrir sin argumentos y se borra al guardar con nombre).
+- `Ctrl+N` sobre una nota sin título con texto pregunta antes de borrar el borrador (**Guardar como...** / **Descartar** / **Cancelar**).
+- Si un archivo Windows-1252 recibe caracteres que no existen en esa codificación (p. ej. `🦀` o `→`), pregunta antes de guardarlo en UTF-8.
+- Autoguardado con *debounce* de notas sin título en `~/.local/share/nota/borrador.txt` (se restaura al abrir sin argumentos y se borra al guardar esa nota con nombre).
 - Apertura directa por CLI: `nota archivo.md`.
 
 ## Compilación
@@ -23,8 +26,27 @@ El binario optimizado se genera en `target/release/nota`. Para ejecutar tests y 
 
 ```bash
 cargo test
-cargo clippy -- -D warnings
+cargo clippy --all-targets -- -D warnings
 ```
+
+### Probar sin pisar la versión instalada (`NOTA_CONFIG_DIR`)
+
+Si `NOTA_CONFIG_DIR` está definida, `config.toml`, `theme.toml` y `borrador.txt` se leen y escriben en ese directorio en lugar de `~/.config/nota` y `~/.local/share/nota`:
+
+```bash
+NOTA_CONFIG_DIR=/tmp/nota-prueba target/release/nota
+```
+
+`cargo run` y `cargo test` ya la apuntan a `target/nota-dev` (ver `.cargo/config.toml`), así que una versión en desarrollo nunca comparte config ni borrador con el AppImage instalado. Esa instancia tampoco sigue el tema de Noctalia; si lo quieres, pon `external_theme_path = "~/.config/nota/theme.toml"` en `target/nota-dev/config.toml`.
+
+## AppImage e instalación
+
+```bash
+scripts/build-appimage.sh   # crea target/appimage/nota-x86_64.AppImage
+scripts/install.sh          # compila, empaqueta e instala para tu usuario (sin sudo)
+```
+
+`install.sh` deja el AppImage en `~/AppImages/nota.AppImage` (la carpeta de Gear Lever), el lanzador en `~/.local/share/applications/nota.desktop`, el icono en `~/.local/share/icons/hicolor/scalable/apps/nota.svg` y el enlace `~/.local/bin/nota` para abrir archivos desde la terminal. Con `--no-build` instala el último AppImage construido. La primera vez descarga `appimagetool` en `target/tools/`.
 
 ## Configuración
 
@@ -56,6 +78,22 @@ foreground = "#ede0da" # o text = "#ede0da"
 accent     = "#ffb68d"
 bar        = "#140e0c" # opcional: si se omite, se deriva del fondo
 ```
+
+También lee archivos que no son TOML válido, con una clave por línea y el color sin comillas (`clave = #hex`, `clave: #hex` o `clave #hex`), como los de pywal o kitty:
+
+```text
+background = #18120f
+foreground: #ede0da
+color4 #ffb68d        # acento si no hay `accent`
+```
+
+### Sincronizar con Noctalia (como Strata y Alacritty)
+
+```bash
+scripts/sync-theme-noctalia.sh
+```
+
+Registra la plantilla `packaging/noctalia/nota-colors.toml` en `~/.config/noctalia/templates.toml` (con copia de seguridad previa) para que Noctalia reescriba `~/.config/nota/theme.toml` en cada cambio de wallpaper o de modo claro/oscuro, y lo genera al momento con `noctalia msg templates-apply`. Se puede ejecutar varias veces sin duplicar nada.
 
 También puedes activar/desactivar esta sincronización o cambiar la ruta desde **Archivo → Configuración...** (`Ctrl+,`).
 
