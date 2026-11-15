@@ -1400,21 +1400,40 @@ impl NotaState {
         self.pending_draft_at = None;
     }
 
+    /// Empieza una nota sin título.
+    ///
+    /// Si se venía de una nota sin título (ya confirmada o guardada), su borrador se borra.
+    /// Si se venía de un archivo con nombre, el borrador pertenece a otra nota: se recupera
+    /// en lugar de borrarlo, porque solo hay un hueco de borrador y el autoguardado lo pisaría.
     fn reset_to_untitled(&mut self) {
-        self.content = text_editor::Content::new();
+        let was_untitled = self.current_path.is_none();
+        let mut restored = None;
+        let mut draft_error = None;
+        if was_untitled {
+            draft_error = autosave::delete_draft().err();
+        } else {
+            match autosave::load_draft() {
+                Ok(Some(draft)) if !draft.trim().is_empty() => restored = Some(draft),
+                Ok(_) => {}
+                Err(err) => draft_error = Some(err),
+            }
+        }
+
+        self.content = match &restored {
+            Some(draft) => text_editor::Content::with_text(draft),
+            None => text_editor::Content::new(),
+        };
         self.current_path = None;
         self.encoding = DetectedEncoding::Utf8;
         self.line_ending = LineEnding::Lf;
         self.is_dirty = false;
         self.saved_text = self.content.text();
         self.line_count = self.content.line_count();
-        self.word_count = 0;
+        self.word_count = count_words(&self.saved_text);
         self.history.clear();
         self.pending_draft_at = None;
-        self.status_message = None;
-        if let Err(err) = autosave::delete_draft() {
-            self.status_message = Some(err);
-        }
+        self.status_message = draft_error
+            .or_else(|| restored.is_some().then(|| "Borrador restaurado".to_string()));
     }
 
     fn load_path(&mut self, path: PathBuf) {
@@ -1820,6 +1839,38 @@ mod tests {
         assert_eq!(state.encoding, DetectedEncoding::Utf8);
         assert_eq!(std::fs::read_to_string(&path).expect("leer"), "Café 🦀");
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Único test que toca el borrador: `.cargo/config.toml` lo aísla en `target/nota-dev`.
+    #[test]
+    fn new_from_named_file_restores_draft_instead_of_deleting_it() {
+        assert!(
+            std::env::var_os(config::CONFIG_DIR_ENV).is_some(),
+            "cargo test debe definir NOTA_CONFIG_DIR para no tocar el borrador real"
+        );
+        let draft = autosave::draft_path().expect("ruta de borrador");
+        autosave::save_draft_to(&draft, "borrador de otra nota").expect("escribir borrador");
+
+        let dir = std::env::temp_dir().join(format!("nota_new_named_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("crear dir temporal");
+        let named = dir.join("archivo.md");
+        std::fs::write(&named, "contenido").expect("escribir archivo");
+
+        let (mut state, _) = NotaState::boot(Config::default(), None, Some(named));
+        let _ = state.update(Message::MenuNew);
+
+        assert_eq!(state.current_path, None);
+        assert_eq!(state.content.text(), "borrador de otra nota");
+        assert!(!state.is_dirty);
+        assert!(draft.exists(), "el borrador no debe borrarse");
+
+        // Ctrl+N ahora sí pregunta, porque la nota sin título tiene texto.
+        let _ = state.update(Message::MenuNew);
+        assert_eq!(state.pending_action, Some(PendingAction::NewFile));
+
+        let _ = autosave::delete_draft_at(&draft);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
