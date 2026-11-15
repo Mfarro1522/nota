@@ -33,6 +33,12 @@ fn main() -> iced::Result {
         min_size: Some(Size::new(360.0, 240.0)),
         transparent: true,
         exit_on_close_request: false,
+        // Igual que el nombre del .desktop, para que el escritorio asocie icono y ventana.
+        #[cfg(target_os = "linux")]
+        platform_specific: window::settings::PlatformSpecific {
+            application_id: "nota".to_string(),
+            ..Default::default()
+        },
         ..window::Settings::default()
     })
     .run()

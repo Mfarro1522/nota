@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=nota
+GenericName=Bloc de notas
+Comment=Bloc de notas minimalista y translúcido
+Exec=nota %F
+Icon=nota
+Terminal=false
+Categories=Utility;TextEditor;
+MimeType=text/plain;text/markdown;
+Keywords=notas;texto;editor;markdown;
+StartupWMClass=nota
