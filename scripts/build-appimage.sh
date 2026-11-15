@@ -28,7 +28,14 @@ install -m 644 packaging/nota.desktop "$APPDIR/nota.desktop"
 install -m 644 packaging/nota.desktop "$APPDIR/usr/share/applications/nota.desktop"
 install -m 644 packaging/nota.svg "$APPDIR/nota.svg"
 install -m 644 packaging/nota.svg "$APPDIR/usr/share/icons/hicolor/scalable/apps/nota.svg"
-ln -s nota.svg "$APPDIR/.DirIcon"
+# appimagetool exige un PNG en .DirIcon (miniatura del archivo en gestores de archivos).
+if command -v rsvg-convert >/dev/null 2>&1; then
+    rsvg-convert -w 256 -h 256 packaging/nota.svg -o "$APPDIR/.DirIcon"
+elif command -v magick >/dev/null 2>&1; then
+    magick -background none packaging/nota.svg -resize 256x256 "png:$APPDIR/.DirIcon"
+else
+    echo "Aviso: sin rsvg-convert ni magick, el AppImage no tendrá miniatura." >&2
+fi
 
 cat > "$APPDIR/AppRun" <<'APPRUN'
 #!/bin/sh
