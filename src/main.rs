@@ -4,6 +4,7 @@ mod app;
 mod autosave;
 mod config;
 mod files;
+mod spell;
 mod theme;
 
 use app::NotaState;

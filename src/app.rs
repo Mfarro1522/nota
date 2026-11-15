@@ -5,13 +5,14 @@ use crate::config::{
     self, Config, ExternalTheme, ExternalThemePoll, FileSignature, ThemePreset, THEME_PRESETS,
 };
 use crate::files::{self, DetectedEncoding, LineEnding};
+use crate::spell::{self, SpellDict, SpellHighlighter, SpellSettings};
 use crate::theme::{self, Palette};
 use iced::keyboard;
 use iced::widget::{
     button, column, container, mouse_area, operation, row, rule, scrollable, slider, space,
     stack, text, text_editor, text_input,
 };
-use iced::{clipboard, event, window, Alignment, Element, Event, Font, Length, Padding, Subscription, Task};
+use iced::{clipboard, event, mouse, window, Alignment, Element, Event, Font, Length, Padding, Subscription, Task};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -19,6 +20,10 @@ use std::time::{Duration, Instant};
 const AUTOSAVE_DEBOUNCE: Duration = Duration::from_secs(2);
 const UNDO_COALESCE_WINDOW: Duration = Duration::from_millis(500);
 const MAX_HISTORY_ENTRIES: usize = 200;
+const MIN_FONT_SIZE: f32 = 8.0;
+const MAX_FONT_SIZE: f32 = 48.0;
+/// Píxeles de desplazamiento de touchpad que equivalen a un paso de zoom (1 px de fuente).
+const ZOOM_PIXELS_PER_STEP: f32 = 40.0;
 
 fn editor_id() -> iced::widget::Id {
     iced::widget::Id::new("nota_editor")
@@ -164,6 +169,13 @@ pub enum Message {
     EncodingConfirmUtf8,
     EncodingCancel,
     EscapePressed,
+    /// Rueda del ratón, se haya usado o no para desplazar el editor (Ctrl+rueda = zoom).
+    WheelScrolled(mouse::ScrollDelta),
+    ModifiersChanged(keyboard::Modifiers),
+    ZoomReset,
+    SpellToggle,
+    SpellLoaded(Result<SpellDict, String>),
+    SpellSuggested(String, Vec<String>),
     Noop,
 }
 
@@ -174,6 +186,19 @@ pub enum ColorField {
     Text,
     Accent,
     Bar,
+}
+
+/// Corrector ortográfico: apagado al arrancar y nunca guardado en la configuración.
+#[derive(Debug, Default)]
+struct SpellState {
+    enabled: bool,
+    loading: bool,
+    /// Se carga en la primera pulsación de F7 y se reutiliza hasta cerrar.
+    dict: Option<SpellDict>,
+    /// Palabra mal escrita bajo el cursor y sus sugerencias (`None` mientras se calculan).
+    hint: Option<(String, Option<Vec<String>>)>,
+    /// Sube cada vez que se reemplaza el `Content` entero, para que el resaltador repinte desde arriba.
+    content_generation: u64,
 }
 
 /// Estado completo de la aplicación.
@@ -203,6 +228,12 @@ pub struct NotaState {
     external_theme_sig: Option<FileSignature>,
     pending_draft_at: Option<Instant>,
     window_id: Option<window::Id>,
+    modifiers: keyboard::Modifiers,
+    /// Ajuste de tamaño de fuente con Ctrl+rueda; solo dura la sesión y se suma al tamaño configurado.
+    zoom_delta: f32,
+    /// Desplazamiento acumulado que todavía no llega a un paso de zoom (ruedas de alta resolución y touchpads).
+    zoom_accum: f32,
+    spell: SpellState,
     /// Ruta de `theme.toml` por defecto ya resuelta (cambia con `NOTA_CONFIG_DIR`).
     default_theme_label: String,
     theme_path_placeholder: String,
@@ -299,6 +330,10 @@ impl NotaState {
             external_theme_sig,
             pending_draft_at: None,
             window_id: None,
+            modifiers: keyboard::Modifiers::default(),
+            zoom_delta: 0.0,
+            zoom_accum: 0.0,
+            spell: SpellState::default(),
             theme_path_placeholder: format!("Ruta opcional (por defecto {default_theme_label})"),
             default_theme_label,
         };
@@ -329,6 +364,7 @@ impl NotaState {
         let mut subs = vec![
             window::close_requests().map(Message::WindowCloseRequested),
             event::listen().map(Message::WindowEvent),
+            event::listen_with(raw_input_event),
         ];
 
         if self.pending_draft_at.is_some() && self.current_path.is_none() {
@@ -356,6 +392,12 @@ impl NotaState {
                 Task::none()
             }
             Message::EditorAction(action) => {
+                if self.modifiers.control()
+                    && matches!(action, text_editor::Action::Scroll { .. })
+                {
+                    // Ctrl+rueda hace zoom (ver `WheelScrolled`); no desplaza el texto.
+                    return Task::none();
+                }
                 self.active_menu = None;
                 let is_edit = action.is_edit();
 
@@ -382,7 +424,13 @@ impl NotaState {
                     self.content.perform(action);
                 }
 
-                Task::none()
+                if is_edit {
+                    // Mientras se escribe no se sugiere nada, solo al mover el cursor.
+                    self.spell.hint = None;
+                    Task::none()
+                } else {
+                    self.refresh_spell_hint()
+                }
             }
             Message::ToggleMenu(menu) => {
                 if self.modal_open() {
@@ -451,7 +499,8 @@ impl NotaState {
                 Task::none()
             }
             Message::SettingsFontSizeChanged(size) => {
-                self.config.font_size = size.clamp(8.0, 48.0);
+                self.config.font_size = size.clamp(MIN_FONT_SIZE, MAX_FONT_SIZE);
+                self.zoom_delta = 0.0;
                 Task::none()
             }
             Message::SettingsFontChanged(font_name) => {
@@ -727,6 +776,79 @@ impl NotaState {
                 }
                 Task::none()
             }
+            Message::ModifiersChanged(modifiers) => {
+                self.modifiers = modifiers;
+                self.zoom_accum = 0.0;
+                Task::none()
+            }
+            Message::WheelScrolled(delta) => {
+                if !self.modifiers.control() || self.modal_open() {
+                    return Task::none();
+                }
+                self.zoom_accum += match delta {
+                    mouse::ScrollDelta::Lines { y, .. } => y,
+                    mouse::ScrollDelta::Pixels { y, .. } => y / ZOOM_PIXELS_PER_STEP,
+                };
+                let steps = self.zoom_accum.trunc();
+                if steps != 0.0 {
+                    self.zoom_accum -= steps;
+                    self.apply_zoom(steps);
+                }
+                Task::none()
+            }
+            Message::ZoomReset => {
+                if self.zoom_delta != 0.0 {
+                    self.zoom_delta = 0.0;
+                    self.zoom_accum = 0.0;
+                    self.status_message = Some(format!(
+                        "Fuente: {:.0} px (tamaño normal)",
+                        self.effective_font_size()
+                    ));
+                }
+                Task::none()
+            }
+            Message::SpellToggle => {
+                if self.modal_open() {
+                    return Task::none();
+                }
+                if self.spell.enabled {
+                    self.spell.enabled = false;
+                    self.spell.hint = None;
+                    self.status_message = Some("Corrector apagado".to_string());
+                    return Task::none();
+                }
+                if self.spell.dict.is_some() {
+                    return self.enable_spell();
+                }
+                if !self.spell.loading {
+                    self.spell.loading = true;
+                    self.status_message = Some("Cargando diccionario...".to_string());
+                    return Task::perform(async { spell::load_spanish() }, Message::SpellLoaded);
+                }
+                Task::none()
+            }
+            Message::SpellLoaded(result) => {
+                self.spell.loading = false;
+                match result {
+                    Ok(dict) => {
+                        self.spell.dict = Some(dict);
+                        self.enable_spell()
+                    }
+                    Err(err) => {
+                        self.status_message = Some(err);
+                        Task::none()
+                    }
+                }
+            }
+            Message::SpellSuggested(word, suggestions) => {
+                // Solo si el cursor sigue sobre esa palabra.
+                if let Some((current, pending)) = &mut self.spell.hint {
+                    if *current == word {
+                        *pending = Some(suggestions);
+                    }
+                }
+                Task::none()
+            }
             Message::Noop => Task::none(),
         }
     }
@@ -745,7 +867,16 @@ impl NotaState {
             .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
             .style(theme::editor_style(self.palette))
             .key_binding(editor_key_binding)
-            .on_action(Message::EditorAction);
+            .on_action(Message::EditorAction)
+            // Siempre con el mismo resaltador: cambiar de tipo reiniciaría el widget y perdería el foco.
+            .highlight_with::<SpellHighlighter>(
+                SpellSettings {
+                    dict: self.spell.dict.clone().filter(|_| self.spell.enabled),
+                    color: self.palette.danger,
+                    generation: self.spell.content_generation,
+                },
+                spell::to_format,
+            );
 
         let status_bar = self.view_status_bar();
 
@@ -936,7 +1067,16 @@ impl NotaState {
             .align_y(Alignment::Center)
             .width(Length::Fill);
 
-        if let Some(status) = &self.status_message {
+        if let Some((word, suggestions)) = &self.spell.hint {
+            let hint = match suggestions {
+                None => format!("«{word}» → ..."),
+                Some(list) if list.is_empty() => format!("«{word}»: sin sugerencias"),
+                Some(list) => format!("«{word}» → {}", list.join(", ")),
+            };
+            bar_row = bar_row
+                .push(space::horizontal())
+                .push(text(hint).size(12).color(self.palette.danger));
+        } else if let Some(status) = &self.status_message {
             bar_row = bar_row
                 .push(space::horizontal())
                 .push(text(status).size(12).color(self.palette.accent_opaque));
@@ -1296,13 +1436,66 @@ impl NotaState {
         self.font = theme::resolve_font(font_name);
     }
 
-    fn effective_font_size(&self) -> f32 {
+    /// Tamaño configurado (o el del tema externo) sin el zoom de sesión.
+    fn base_font_size(&self) -> f32 {
         if self.config.follow_external_theme {
             if let Some(size) = self.external_theme.as_ref().and_then(|t| t.font_size) {
                 return size;
             }
         }
         self.config.font_size
+    }
+
+    fn effective_font_size(&self) -> f32 {
+        (self.base_font_size() + self.zoom_delta).clamp(MIN_FONT_SIZE, MAX_FONT_SIZE)
+    }
+
+    fn enable_spell(&mut self) -> Task<Message> {
+        self.spell.enabled = true;
+        self.status_message = Some("Corrector activo · F7 lo apaga".to_string());
+        self.refresh_spell_hint()
+    }
+
+    /// Marca la palabra mal escrita bajo el cursor y pide sus sugerencias en segundo plano
+    /// (una palabra larga puede tardar más de 100 ms).
+    fn refresh_spell_hint(&mut self) -> Task<Message> {
+        let Some(dict) = self.spell.dict.clone().filter(|_| self.spell.enabled) else {
+            self.spell.hint = None;
+            return Task::none();
+        };
+        let position = self.content.cursor().position;
+        let word = self.content.line(position.line).and_then(|line| {
+            let text = line.text;
+            let range = spell::word_at(&text, position.column)?;
+            Some(text[range].to_string())
+        });
+        let Some(word) = word.filter(|w| !dict.is_correct(w)) else {
+            self.spell.hint = None;
+            return Task::none();
+        };
+        if self.spell.hint.as_ref().is_some_and(|(cached, _)| *cached == word) {
+            return Task::none();
+        }
+        self.spell.hint = Some((word.clone(), None));
+        Task::perform(
+            async move {
+                let suggestions = dict.suggestions(&word);
+                (word, suggestions)
+            },
+            |(word, suggestions)| Message::SpellSuggested(word, suggestions),
+        )
+    }
+
+    /// Cambia el zoom de sesión en `steps` píxeles (positivo agranda) sin salirse de los límites.
+    fn apply_zoom(&mut self, steps: f32) {
+        let base = self.base_font_size();
+        let target = (base + self.zoom_delta + steps).clamp(MIN_FONT_SIZE, MAX_FONT_SIZE);
+        self.zoom_delta = target - base;
+        self.status_message = Some(if self.zoom_delta == 0.0 {
+            format!("Fuente: {target:.0} px (tamaño normal)")
+        } else {
+            format!("Fuente: {target:.0} px · Ctrl+0 restaura")
+        });
     }
 
     fn effective_opacity_percent(&self) -> u8 {
@@ -1379,6 +1572,7 @@ impl NotaState {
         let mut next_content = text_editor::Content::with_text(&entry.text);
         next_content.move_to(entry.cursor);
         self.content = next_content;
+        self.spell.content_generation += 1;
         let text = self.content.text();
         self.on_buffer_mutated(&text);
     }
@@ -1423,6 +1617,7 @@ impl NotaState {
             Some(draft) => text_editor::Content::with_text(draft),
             None => text_editor::Content::new(),
         };
+        self.spell.content_generation += 1;
         self.current_path = None;
         self.encoding = DetectedEncoding::Utf8;
         self.line_ending = LineEnding::Lf;
@@ -1441,6 +1636,7 @@ impl NotaState {
             Ok(loaded) => {
                 self.word_count = count_words(&loaded.content);
                 self.content = text_editor::Content::with_text(&loaded.content);
+                self.spell.content_generation += 1;
                 self.line_count = self.content.line_count();
                 self.current_path = Some(path);
                 self.encoding = loaded.encoding;
@@ -1615,6 +1811,10 @@ fn editor_key_binding(key_press: text_editor::KeyPress) -> Option<text_editor::B
         return Some(text_editor::Binding::Custom(Message::EscapePressed));
     }
 
+    if is_spell_toggle(&key_press.key, key_press.modifiers) {
+        return Some(text_editor::Binding::Custom(Message::SpellToggle));
+    }
+
     text_editor::Binding::from_key_press(key_press)
 }
 
@@ -1638,6 +1838,7 @@ fn map_app_or_undo_shortcut(
         Some('z') if modifiers.shift() => Some(Message::EditRedo),
         Some('z') if !modifiers.shift() => Some(Message::EditUndo),
         Some('y') if !modifiers.shift() => Some(Message::EditRedo),
+        Some('0') if !modifiers.shift() => Some(Message::ZoomReset),
         _ => None,
     }
 }
@@ -1657,6 +1858,10 @@ fn map_global_shortcut(
         return None;
     }
 
+    if is_spell_toggle(key, modifiers) {
+        return Some(Message::SpellToggle);
+    }
+
     if let Some(msg) = map_app_or_undo_shortcut(key, physical_key, modifiers) {
         return Some(msg);
     }
@@ -1670,6 +1875,22 @@ fn map_global_shortcut(
         Some('c') if !modifiers.shift() => Some(Message::EditCopy),
         Some('x') if !modifiers.shift() => Some(Message::EditCut),
         Some('v') if !modifiers.shift() => Some(Message::EditPaste),
+        _ => None,
+    }
+}
+
+/// `F7` sin modificadores enciende o apaga el corrector.
+fn is_spell_toggle(key: &keyboard::Key, modifiers: keyboard::Modifiers) -> bool {
+    modifiers.is_empty() && matches!(key.as_ref(), keyboard::Key::Named(keyboard::key::Named::F7))
+}
+
+/// Rueda y modificadores llegan aunque el editor ya haya usado el evento para desplazarse.
+fn raw_input_event(event: Event, _status: event::Status, _window: window::Id) -> Option<Message> {
+    match event {
+        Event::Mouse(mouse::Event::WheelScrolled { delta }) => Some(Message::WheelScrolled(delta)),
+        Event::Keyboard(keyboard::Event::ModifiersChanged(modifiers)) => {
+            Some(Message::ModifiersChanged(modifiers))
+        }
         _ => None,
     }
 }
@@ -1879,5 +2100,62 @@ mod tests {
         assert_eq!(count_words(""), 0);
         assert_eq!(count_words("   \n\t "), 0);
         assert_eq!(count_words("hola   mundo\nesto es nota"), 5);
+    }
+
+    #[test]
+    fn ctrl_wheel_zooms_within_limits_and_ctrl0_resets() {
+        let mut state = untitled_state_with("");
+        let base = state.effective_font_size();
+        let notch_up = mouse::ScrollDelta::Lines { x: 0.0, y: 1.0 };
+
+        // Sin Ctrl la rueda no cambia la fuente.
+        let _ = state.update(Message::WheelScrolled(notch_up));
+        assert_eq!(state.effective_font_size(), base);
+
+        let _ = state.update(Message::ModifiersChanged(keyboard::Modifiers::CTRL));
+        let _ = state.update(Message::WheelScrolled(notch_up));
+        let _ = state.update(Message::WheelScrolled(notch_up));
+        assert_eq!(state.effective_font_size(), base + 2.0);
+
+        // El touchpad acumula píxeles hasta completar un paso.
+        let half = mouse::ScrollDelta::Pixels { x: 0.0, y: -ZOOM_PIXELS_PER_STEP / 2.0 };
+        let _ = state.update(Message::WheelScrolled(half));
+        assert_eq!(state.effective_font_size(), base + 2.0);
+        let _ = state.update(Message::WheelScrolled(half));
+        assert_eq!(state.effective_font_size(), base + 1.0);
+
+        for _ in 0..100 {
+            let _ = state.update(Message::WheelScrolled(notch_up));
+        }
+        assert_eq!(state.effective_font_size(), MAX_FONT_SIZE);
+        // Al bajar desde el tope responde enseguida (no acumula zoom "fantasma").
+        let _ = state.update(Message::WheelScrolled(mouse::ScrollDelta::Lines { x: 0.0, y: -1.0 }));
+        assert_eq!(state.effective_font_size(), MAX_FONT_SIZE - 1.0);
+
+        let _ = state.update(Message::ZoomReset);
+        assert_eq!(state.effective_font_size(), base);
+        assert_eq!(state.config.font_size, base, "el zoom no toca la configuración");
+    }
+
+    #[test]
+    fn f7_toggles_spell_check_and_hints_word_under_cursor() {
+        let dict = spellbook::Dictionary::new("SET UTF-8\n", "2\nhola\nmundo\n").unwrap();
+        let mut state = untitled_state_with("hola mumdo");
+        // Diccionario ya cargado: F7 no tiene que buscarlo en el sistema.
+        state.spell.dict = Some(SpellDict(Arc::new(dict)));
+
+        let _ = state.update(Message::SpellToggle);
+        assert!(state.spell.enabled);
+        assert!(state.spell.hint.is_none(), "el cursor está en «hola»");
+
+        let _ = state.update(Message::EditorAction(text_editor::Action::Move(
+            text_editor::Motion::DocumentEnd,
+        )));
+        let (word, _) = state.spell.hint.clone().expect("«mumdo» no está en el diccionario");
+        assert_eq!(word, "mumdo");
+
+        let _ = state.update(Message::SpellToggle);
+        assert!(!state.spell.enabled);
+        assert!(state.spell.hint.is_none());
     }
 }

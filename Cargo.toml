@@ -5,11 +5,12 @@ edition = "2021"
 description = "Bloc de notas minimalista, privado y translúcido para Wayland/Linux"
 
 [dependencies]
-iced = { version = "0.14.0", features = ["tokio"] }
+iced = { version = "0.14.0", features = ["tokio", "advanced"] }
 rfd = "0.17"
 encoding_rs = "0.8"
 serde = { version = "1", features = ["derive"] }
 toml = "0.8"
+spellbook = "0.4"
 
 [profile.release]
 lto = true

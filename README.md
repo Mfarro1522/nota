@@ -13,6 +13,7 @@ Bloc de notas minimalista, privado y translúcido escrito en Rust (`iced 0.14.0`
 - Si un archivo Windows-1252 recibe caracteres que no existen en esa codificación (p. ej. `🦀` o `→`), pregunta antes de guardarlo en UTF-8.
 - Autoguardado con *debounce* de notas sin título en `~/.local/share/nota/borrador.txt` (se restaura al abrir sin argumentos y se borra al guardar esa nota con nombre).
 - Apertura directa por CLI: `nota archivo.md`.
+- Corrector ortográfico opcional con `F7`: marca en rojo las palabras que no reconoce y, al poner el cursor sobre una, muestra hasta tres sugerencias en la barra de estado. Está apagado al abrir y no se guarda. Usa un diccionario Hunspell de español del sistema (`sudo pacman -S hunspell-es_any`, o la variante de tu país como `hunspell-es_pe`); si tu idioma es `es_XX`, prefiere esa variante.
 
 ## Compilación
 
@@ -112,4 +113,7 @@ También puedes activar/desactivar esta sincronización o cambiar la ruta desde 
 | `Ctrl+Y` / `Ctrl+Shift+Z` | Rehacer |
 | `Ctrl+X` / `Ctrl+C` / `Ctrl+V` | Cortar / Copiar / Pegar |
 | `Ctrl+A` | Seleccionar todo |
+| `Ctrl+rueda` | Agrandar / achicar la fuente (solo en esta sesión) |
+| `Ctrl+0` | Volver al tamaño de fuente normal |
+| `F7` | Encender / apagar el corrector ortográfico (solo en esta sesión) |
 | `Esc` | Cerrar menú o cancelar modal |
