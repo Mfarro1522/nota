@@ -46,7 +46,7 @@ scripts/build-appimage.sh   # crea target/appimage/nota-x86_64.AppImage
 scripts/install.sh          # compila, empaqueta e instala para tu usuario (sin sudo)
 ```
 
-`install.sh` deja el AppImage en `~/AppImages/nota.AppImage` (la carpeta de Gear Lever), el lanzador en `~/.local/share/applications/nota.desktop`, el icono en `~/.local/share/icons/hicolor/scalable/apps/nota.svg` y el enlace `~/.local/bin/nota` para abrir archivos desde la terminal. Con `--no-build` instala el último AppImage construido. La primera vez descarga `appimagetool` en `target/tools/`.
+`install.sh` deja el AppImage en `~/AppImages/nota.AppImage` (la carpeta de Gear Lever), el lanzador en `~/.local/share/applications/nota.desktop`, el icono en `~/.local/share/icons/hicolor/scalable/apps/nota.svg` el enlace `~/.local/bin/nota` para abrir archivos desde la terminal y el comando `nota-sync-theme`; si Noctalia está configurado, también registra la plantilla de tema. Con `--no-build` instala el último AppImage construido. La primera vez descarga `appimagetool` en `target/tools/`.
 
 ## Configuración
 
@@ -90,10 +90,11 @@ color4 #ffb68d        # acento si no hay `accent`
 ### Sincronizar con Noctalia (como Strata y Alacritty)
 
 ```bash
-scripts/sync-theme-noctalia.sh
+nota-sync-theme                  # instalado por scripts/install.sh
+scripts/sync-theme-noctalia.sh   # lo mismo, desde el proyecto
 ```
 
-Registra la plantilla `packaging/noctalia/nota-colors.toml` en `~/.config/noctalia/templates.toml` (con copia de seguridad previa) para que Noctalia reescriba `~/.config/nota/theme.toml` en cada cambio de wallpaper o de modo claro/oscuro, y lo genera al momento con `noctalia msg templates-apply`. Se puede ejecutar varias veces sin duplicar nada.
+Registra una plantilla (`~/.config/noctalia/templates/nota-colors.toml`) en `~/.config/noctalia/templates.toml` (con copia de seguridad previa) para que Noctalia reescriba `~/.config/nota/theme.toml` en cada cambio de wallpaper o de modo claro/oscuro, y lo genera al momento con `noctalia msg templates-apply`. Se puede ejecutar varias veces sin duplicar nada.
 
 También puedes activar/desactivar esta sincronización o cambiar la ruta desde **Archivo → Configuración...** (`Ctrl+,`).
 

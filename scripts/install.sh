@@ -4,6 +4,8 @@
 #   ~/.local/bin/nota                                  (enlace para usar `nota archivo.md`)
 #   ~/.local/share/applications/nota.desktop           (lanzador)
 #   ~/.local/share/icons/hicolor/scalable/apps/nota.svg
+#   ~/.local/bin/nota-sync-theme                       (sincroniza el tema con Noctalia)
+# Si Noctalia está configurado, además registra la plantilla de tema (idempotente).
 # Uso: scripts/install.sh [--no-build]
 set -euo pipefail
 
@@ -13,6 +15,7 @@ DATA_HOME="${XDG_DATA_HOME:-$HOME/.local/share}"
 APP_DIR="$HOME/AppImages"
 TARGET="$APP_DIR/nota.AppImage"
 BIN_LINK="$HOME/.local/bin/nota"
+SYNC_BIN="$HOME/.local/bin/nota-sync-theme"
 DESKTOP="$DATA_HOME/applications/nota.desktop"
 ICON="$DATA_HOME/icons/hicolor/scalable/apps/nota.svg"
 
@@ -38,6 +41,13 @@ chmod 644 "$DESKTOP"
 command -v update-desktop-database >/dev/null && update-desktop-database -q "$(dirname "$DESKTOP")" || true
 command -v gtk-update-icon-cache >/dev/null && gtk-update-icon-cache -q -t "$DATA_HOME/icons/hicolor" 2>/dev/null || true
 
+install -m 755 "$ROOT/scripts/sync-theme-noctalia.sh" "$SYNC_BIN"
+
 echo "Instalado: $TARGET"
 echo "Lanzador:  $DESKTOP"
 echo "Comando:   $BIN_LINK"
+echo "Tema:      $SYNC_BIN"
+
+if [[ -f "${XDG_CONFIG_HOME:-$HOME/.config}/noctalia/templates.toml" ]]; then
+    "$SYNC_BIN"
+fi

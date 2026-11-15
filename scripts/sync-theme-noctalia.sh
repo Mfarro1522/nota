@@ -6,14 +6,13 @@
 # nota vigila ese archivo y aplica los colores sin reiniciar, así que no hace falta post_hook.
 #
 # Es idempotente: si la plantilla ya está registrada, solo actualiza el archivo de plantilla.
-# Uso: scripts/sync-theme-noctalia.sh
+# No depende de la carpeta del proyecto: install.sh lo copia como ~/.local/bin/nota-sync-theme.
+# Uso: nota-sync-theme   (o scripts/sync-theme-noctalia.sh)
 set -euo pipefail
 
-ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 CONFIG_HOME="${XDG_CONFIG_HOME:-$HOME/.config}"
 NOCTALIA_DIR="$CONFIG_HOME/noctalia"
 TEMPLATES_TOML="$NOCTALIA_DIR/templates.toml"
-TEMPLATE_SRC="$ROOT/packaging/noctalia/nota-colors.toml"
 TEMPLATE_DST="$NOCTALIA_DIR/templates/nota-colors.toml"
 THEME_OUT="$CONFIG_HOME/nota/theme.toml"
 STRATA_COLORS="${XDG_STATE_HOME:-$HOME/.local/state}/omarchy/current/theme/colors.toml"
@@ -25,7 +24,14 @@ if [[ ! -f "$TEMPLATES_TOML" ]]; then
 fi
 
 mkdir -p "$(dirname "$TEMPLATE_DST")" "$(dirname "$THEME_OUT")"
-install -m 644 "$TEMPLATE_SRC" "$TEMPLATE_DST"
+# Plantilla de Noctalia: surface -> fondo, on_surface -> texto, primary -> acento.
+cat > "$TEMPLATE_DST" <<'TEMPLATE'
+# Generado por Noctalia -> leído en vivo por nota (~/.config/nota/theme.toml)
+background = "{{colors.surface.default.hex}}"
+foreground = "{{colors.on_surface.default.hex}}"
+accent     = "{{colors.primary.default.hex}}"
+bar        = "{{colors.surface_container_lowest.default.hex}}"
+TEMPLATE
 echo "Plantilla: $TEMPLATE_DST"
 
 if grep -qF "$SECTION" "$TEMPLATES_TOML"; then
