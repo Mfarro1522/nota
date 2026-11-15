@@ -127,6 +127,21 @@ pub fn encode_text(
     }
 }
 
+/// Si guardar `text` en `encoding` obligaría a pasar a UTF-8, devuelve el primer carácter
+/// que no existe en Windows-1252 (para explicarle al usuario por qué cambia).
+pub fn char_forcing_utf8(text: &str, encoding: DetectedEncoding) -> Option<char> {
+    if encoding != DetectedEncoding::Windows1252 {
+        return None;
+    }
+    let (_, _, had_unmappable) = WINDOWS_1252.encode(text);
+    if !had_unmappable {
+        return None;
+    }
+    let mut buf = [0u8; 4];
+    text.chars()
+        .find(|c| WINDOWS_1252.encode(c.encode_utf8(&mut buf)).2)
+}
+
 /// Lee un archivo desde disco sin usar `unwrap()`.
 pub fn load_file(path: &Path) -> Result<LoadedFile, String> {
     let bytes =
@@ -195,6 +210,20 @@ mod tests {
         let (encoded_lf, _) =
             encode_text(&loaded_lf.content, loaded_lf.line_ending, loaded_lf.encoding);
         assert_eq!(encoded_lf, lf_bytes);
+    }
+
+    #[test]
+    fn finds_char_that_forces_utf8_only_for_windows1252() {
+        assert_eq!(
+            char_forcing_utf8("Café € ok", DetectedEncoding::Windows1252),
+            None
+        );
+        assert_eq!(
+            char_forcing_utf8("Café → 🦀", DetectedEncoding::Windows1252),
+            Some('→')
+        );
+        assert_eq!(char_forcing_utf8("🦀", DetectedEncoding::Utf8), None);
+        assert_eq!(char_forcing_utf8("🦀", DetectedEncoding::Utf8Bom), None);
     }
 
     #[test]

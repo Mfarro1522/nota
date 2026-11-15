@@ -40,6 +40,14 @@ pub enum PendingAction {
     OpenFile,
 }
 
+/// Guardado en espera de que el usuario acepte pasar de Windows-1252 a UTF-8.
+#[derive(Debug, Clone, PartialEq)]
+struct EncodingPrompt {
+    path: PathBuf,
+    offending: char,
+    then: Option<PendingAction>,
+}
+
 /// Entrada de historial para Deshacer / Rehacer.
 #[derive(Debug, Clone, PartialEq)]
 struct HistoryEntry {
@@ -153,6 +161,8 @@ pub enum Message {
     ConfirmSaveAndContinue,
     ConfirmDiscardAndContinue,
     ConfirmCancel,
+    EncodingConfirmUtf8,
+    EncodingCancel,
     EscapePressed,
     Noop,
 }
@@ -186,6 +196,7 @@ pub struct NotaState {
     pending_action: Option<PendingAction>,
     /// Acción que se reanuda cuando termine el diálogo «Guardar como» lanzado desde el modal de confirmación.
     after_save: Option<PendingAction>,
+    encoding_prompt: Option<EncodingPrompt>,
     show_settings: bool,
     settings_backup: Option<Config>,
     external_theme: Option<ExternalTheme>,
@@ -277,6 +288,7 @@ impl NotaState {
             active_menu: None,
             pending_action: None,
             after_save: None,
+            encoding_prompt: None,
             show_settings: false,
             settings_backup: None,
             external_theme,
@@ -367,7 +379,7 @@ impl NotaState {
                 Task::none()
             }
             Message::ToggleMenu(menu) => {
-                if self.pending_action.is_some() || self.show_settings {
+                if self.modal_open() {
                     return Task::none();
                 }
                 self.active_menu = if self.active_menu == Some(menu) {
@@ -412,7 +424,7 @@ impl NotaState {
             }
             Message::MenuSettings => {
                 self.active_menu = None;
-                if self.pending_action.is_some() {
+                if self.pending_action.is_some() || self.encoding_prompt.is_some() {
                     return Task::none();
                 }
                 if !self.show_settings {
@@ -546,14 +558,10 @@ impl NotaState {
             }
             Message::FilePickedToSave(maybe_path) => {
                 let continuation = self.after_save.take();
-                if let Some(path) = maybe_path {
-                    if self.write_to_path(path) {
-                        if let Some(action) = continuation {
-                            return self.execute_pending_action(action);
-                        }
-                    }
+                match maybe_path {
+                    Some(path) => self.save_to(path, continuation),
+                    None => operation::focus(editor_id()),
                 }
-                operation::focus(editor_id())
             }
             Message::EditUndo => {
                 self.active_menu = None;
@@ -641,8 +649,7 @@ impl NotaState {
                     ..
                 }) = event
                 {
-                    let allow_editor_shortcuts =
-                        !self.show_settings && self.pending_action.is_none();
+                    let allow_editor_shortcuts = !self.modal_open();
                     if let Some(msg) = map_global_shortcut(
                         &key,
                         physical_key,
@@ -672,13 +679,9 @@ impl NotaState {
                     self.after_save = Some(action);
                     return self.pick_file_to_save();
                 };
-                if self.write_to_path(path) {
-                    self.pending_action = None;
-                    return self.execute_pending_action(action);
-                }
-                // Si falló el guardado, mantener el documento abierto y mostrar error en barra de estado.
+                // Si falla el guardado, el documento queda abierto y el error en la barra de estado.
                 self.pending_action = None;
-                operation::focus(editor_id())
+                self.save_to(path, Some(action))
             }
             Message::ConfirmDiscardAndContinue => {
                 let Some(action) = self.pending_action.take() else {
@@ -690,7 +693,21 @@ impl NotaState {
                 self.pending_action = None;
                 operation::focus(editor_id())
             }
+            Message::EncodingConfirmUtf8 => {
+                let Some(prompt) = self.encoding_prompt.take() else {
+                    return Task::none();
+                };
+                self.finish_save(prompt.path, prompt.then)
+            }
+            Message::EncodingCancel => {
+                self.encoding_prompt = None;
+                self.status_message = Some("Guardado cancelado".to_string());
+                operation::focus(editor_id())
+            }
             Message::EscapePressed => {
+                if self.encoding_prompt.is_some() {
+                    return self.update(Message::EncodingCancel);
+                }
                 if self.pending_action.is_some() {
                     self.pending_action = None;
                     return operation::focus(editor_id());
@@ -753,6 +770,10 @@ impl NotaState {
 
         if let Some(pending) = self.pending_action {
             layers.push(self.view_confirm_modal(pending));
+        }
+
+        if let Some(prompt) = &self.encoding_prompt {
+            layers.push(self.view_encoding_modal(prompt));
         }
 
         stack(layers)
@@ -967,6 +988,51 @@ impl NotaState {
             ]
             .spacing(14)
             .width(380),
+        )
+        .padding(20)
+        .style(theme::popup_container(self.palette));
+
+        mouse_area(
+            container(card)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .center_x(Length::Fill)
+                .center_y(Length::Fill)
+                .style(theme::modal_backdrop()),
+        )
+        .on_press(Message::Noop)
+        .into()
+    }
+
+    fn view_encoding_modal(&self, prompt: &EncodingPrompt) -> Element<'_, Message> {
+        let code = prompt.offending as u32;
+        let body = format!(
+            "Este archivo está en Windows-1252, pero el texto tiene «{}» (U+{code:04X}), que no \
+             existe en esa codificación. Si continúas se guardará en UTF-8; los programas \
+             antiguos de Windows podrían mostrar mal los acentos.",
+            prompt.offending
+        );
+
+        let card = container(
+            column![
+                text("Cambio de codificación").size(16),
+                text(body).size(13).color(self.palette.text_muted),
+                row![
+                    space::horizontal(),
+                    button(text("Cancelar").size(13))
+                        .padding(Padding::from([7, 14]))
+                        .style(theme::modal_button_style(self.palette, false, false))
+                        .on_press(Message::EncodingCancel),
+                    button(text("Guardar en UTF-8").size(13))
+                        .padding(Padding::from([7, 14]))
+                        .style(theme::modal_button_style(self.palette, true, false))
+                        .on_press(Message::EncodingConfirmUtf8),
+                ]
+                .spacing(8)
+                .width(Length::Fill),
+            ]
+            .spacing(14)
+            .width(400),
         )
         .padding(20)
         .style(theme::popup_container(self.palette));
@@ -1277,6 +1343,10 @@ impl NotaState {
         self.palette.text_opaque
     }
 
+    fn modal_open(&self) -> bool {
+        self.show_settings || self.pending_action.is_some() || self.encoding_prompt.is_some()
+    }
+
     /// Indica si `action` debe pedir confirmación antes de ejecutarse.
     ///
     /// Con un archivo con nombre, pregunta si hay cambios sin guardar. Con una nota sin
@@ -1365,11 +1435,32 @@ impl NotaState {
 
     fn save_current_or_prompt(&mut self) -> Task<Message> {
         if let Some(path) = self.current_path.clone() {
-            self.write_to_path(path);
-            operation::focus(editor_id())
+            self.save_to(path, None)
         } else {
             self.pick_file_to_save()
         }
+    }
+
+    /// Guarda en `path` y luego ejecuta `then`; si el guardado cambiaría Windows-1252 a UTF-8, pregunta antes.
+    fn save_to(&mut self, path: PathBuf, then: Option<PendingAction>) -> Task<Message> {
+        if let Some(offending) = files::char_forcing_utf8(&self.content.text(), self.encoding) {
+            self.encoding_prompt = Some(EncodingPrompt {
+                path,
+                offending,
+                then,
+            });
+            return Task::none();
+        }
+        self.finish_save(path, then)
+    }
+
+    fn finish_save(&mut self, path: PathBuf, then: Option<PendingAction>) -> Task<Message> {
+        if self.write_to_path(path) {
+            if let Some(action) = then {
+                return self.execute_pending_action(action);
+            }
+        }
+        operation::focus(editor_id())
     }
 
     fn write_to_path(&mut self, path: PathBuf) -> bool {
@@ -1377,12 +1468,18 @@ impl NotaState {
         let text = self.content.text();
         match files::save_file(&path, &text, self.line_ending, self.encoding) {
             Ok(final_encoding) => {
+                let changed_encoding = final_encoding != self.encoding;
+                let previous_label = self.encoding.label();
                 self.current_path = Some(path);
                 self.encoding = final_encoding;
                 self.is_dirty = false;
                 self.saved_text = text;
                 self.pending_draft_at = None;
-                self.status_message = Some("Guardado".to_string());
+                self.status_message = Some(if changed_encoding {
+                    format!("Guardado en {} (antes {previous_label})", final_encoding.label())
+                } else {
+                    "Guardado".to_string()
+                });
                 // El borrador pertenece a la nota sin título; guardar otro archivo no debe tocarlo.
                 if was_untitled {
                     if let Err(err) = autosave::delete_draft() {
@@ -1691,6 +1788,34 @@ mod tests {
         let _ = state.update(Message::EditUndo);
         assert_eq!(state.content.text(), "abc");
         assert!(!state.is_dirty);
+    }
+
+    #[test]
+    fn saving_windows1252_with_unmappable_text_asks_first() {
+        let dir = std::env::temp_dir().join(format!("nota_enc_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("crear dir temporal");
+        let path = dir.join("viejo.txt");
+        std::fs::write(&path, [b'C', b'a', b'f', 0xE9]).expect("escribir 1252");
+
+        let (mut state, _) = NotaState::boot(Config::default(), None, Some(path.clone()));
+        assert_eq!(state.encoding, DetectedEncoding::Windows1252);
+        state.content = text_editor::Content::with_text("Café 🦀");
+        state.is_dirty = true;
+
+        let _ = state.update(Message::MenuSave);
+        assert_eq!(
+            state.encoding_prompt.as_ref().map(|p| p.offending),
+            Some('🦀')
+        );
+        assert_eq!(std::fs::read(&path).expect("leer"), [b'C', b'a', b'f', 0xE9]);
+
+        let _ = state.update(Message::EncodingConfirmUtf8);
+        assert!(state.encoding_prompt.is_none());
+        assert_eq!(state.encoding, DetectedEncoding::Utf8);
+        assert_eq!(std::fs::read_to_string(&path).expect("leer"), "Café 🦀");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
