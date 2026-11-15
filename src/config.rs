@@ -248,6 +248,7 @@ struct RawExternalTheme {
     accent: Option<String>,
     bar: Option<String>,
     color8: Option<String>,
+    color4: Option<String>,
     selection: Option<String>,
     opacity: Option<f32>,
     font: Option<String>,
@@ -287,11 +288,101 @@ struct RawNormalColors {
     blue: Option<String>,
 }
 
-/// Parsea un archivo de tema externo compatible con `nota`, formato Strata/Noctalia y Alacritty TOML.
+/// Parsea un archivo de tema externo: TOML (`nota`, Strata/Noctalia, Alacritty) o líneas
+/// `clave = #hex` sin comillas (pywal, kitty, plantillas de Matugen y similares).
 pub fn parse_external_theme_str(raw: &str) -> Result<ExternalTheme, String> {
-    let parsed: RawExternalTheme =
-        toml::from_str(raw).map_err(|err| format!("Error en theme.toml: {err}"))?;
+    let parsed = match toml::from_str::<RawExternalTheme>(raw) {
+        Ok(parsed) => parsed,
+        Err(err) => parse_key_value_theme(raw)
+            .ok_or_else(|| format!("Error en theme.toml: {err}"))?,
+    };
+    Ok(resolve_external_theme(parsed))
+}
 
+/// Lee líneas `clave = valor`, `clave: valor` o `clave valor`, con o sin comillas.
+///
+/// Un `#` solo es comentario al principio de la línea o tras un espacio dentro del valor,
+/// para que `background = #1a1b26 # fondo` funcione. Devuelve `None` si no reconoce ninguna clave.
+fn parse_key_value_theme(raw: &str) -> Option<RawExternalTheme> {
+    let mut theme = RawExternalTheme::default();
+    let mut recognized = 0usize;
+
+    for line in raw.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with("//") || line.starts_with('[') {
+            continue;
+        }
+        let (key, value) = if let Some(pair) = line.split_once('=') {
+            pair
+        } else if let Some(pair) = line.split_once(':') {
+            pair
+        } else if let Some(pair) = line.split_once(char::is_whitespace) {
+            pair
+        } else {
+            continue;
+        };
+
+        let key = key
+            .trim()
+            .trim_start_matches("--")
+            .trim_start_matches(['$', '@'])
+            .to_ascii_lowercase()
+            .replace('-', "_");
+        let Some(value) = clean_theme_value(value) else {
+            continue;
+        };
+
+        let slot = match key.as_str() {
+            "background" => &mut theme.background,
+            "text" => &mut theme.text,
+            "foreground" => &mut theme.foreground,
+            "accent" => &mut theme.accent,
+            "bar" => &mut theme.bar,
+            "color8" => &mut theme.color8,
+            "color4" => &mut theme.color4,
+            "selection" => &mut theme.selection,
+            "font" => &mut theme.font,
+            "opacity" => {
+                if let Ok(v) = value.parse() {
+                    theme.opacity = Some(v);
+                    recognized += 1;
+                }
+                continue;
+            }
+            "font_size" => {
+                if let Ok(v) = value.parse() {
+                    theme.font_size = Some(v);
+                    recognized += 1;
+                }
+                continue;
+            }
+            _ => continue,
+        };
+        *slot = Some(value);
+        recognized += 1;
+    }
+
+    (recognized > 0).then_some(theme)
+}
+
+/// Quita comillas, comentarios finales y `;`/`,` de un valor de tema.
+fn clean_theme_value(raw: &str) -> Option<String> {
+    let value = raw.trim();
+    let value = if let Some(quote) = value.chars().next().filter(|c| *c == '"' || *c == '\'') {
+        let rest = &value[1..];
+        rest.split_once(quote).map_or(rest, |(inside, _)| inside)
+    } else {
+        let without_comment = value
+            .find(" #")
+            .or_else(|| value.find("\t#"))
+            .map_or(value, |idx| &value[..idx]);
+        without_comment.trim().trim_end_matches([';', ','])
+    };
+    let value = value.trim();
+    (!value.is_empty()).then(|| value.to_string())
+}
+
+fn resolve_external_theme(parsed: RawExternalTheme) -> ExternalTheme {
     let nested = parsed.colors.as_ref();
     let background = parsed
         .background
@@ -309,7 +400,8 @@ pub fn parse_external_theme_str(raw: &str) -> Result<ExternalTheme, String> {
         .accent
         .or_else(|| nested.and_then(|c| c.accent.clone()))
         .or_else(|| nested.and_then(|c| c.normal.as_ref()?.blue.clone()))
-        .or_else(|| nested.and_then(|c| c.cursor.as_ref()?.cursor.clone()));
+        .or_else(|| nested.and_then(|c| c.cursor.as_ref()?.cursor.clone()))
+        .or(parsed.color4);
 
     let bar = parsed
         .bar
@@ -317,7 +409,7 @@ pub fn parse_external_theme_str(raw: &str) -> Result<ExternalTheme, String> {
         .or(parsed.color8)
         .or(parsed.selection);
 
-    Ok(ExternalTheme {
+    ExternalTheme {
         background,
         text,
         accent,
@@ -331,7 +423,7 @@ pub fn parse_external_theme_str(raw: &str) -> Result<ExternalTheme, String> {
             .font_size
             .filter(|v| v.is_finite())
             .map(|v| v.clamp(8.0, 48.0)),
-    })
+    }
 }
 
 /// Resuelve la ruta del archivo de tema externo (`theme.toml` por defecto junto a `config.toml`).
@@ -508,5 +600,48 @@ blue = "#89b4fa"
         assert_eq!(parsed_ala.background.as_deref(), Some("#11111b"));
         assert_eq!(parsed_ala.text.as_deref(), Some("#cdd6f4"));
         assert_eq!(parsed_ala.accent.as_deref(), Some("#89b4fa"));
+    }
+
+    #[test]
+    fn parses_unquoted_key_value_theme() {
+        let raw = "\
+# generado por un script de wallpaper
+background = #18120f
+foreground=#ede0da   # texto
+accent: #ffb68d;
+bar = \"#140e0c\"
+opacity = 0.7
+font = JetBrains Mono
+font-size = 14
+desconocida = #000000
+";
+        let parsed = parse_external_theme_str(raw).expect("formato clave = #hex");
+        assert_eq!(parsed.background.as_deref(), Some("#18120f"));
+        assert_eq!(parsed.text.as_deref(), Some("#ede0da"));
+        assert_eq!(parsed.accent.as_deref(), Some("#ffb68d"));
+        assert_eq!(parsed.bar.as_deref(), Some("#140e0c"));
+        assert_eq!(parsed.opacity, Some(0.7));
+        assert_eq!(parsed.font.as_deref(), Some("JetBrains Mono"));
+        assert_eq!(parsed.font_size, Some(14.0));
+    }
+
+    #[test]
+    fn parses_kitty_and_pywal_style_themes() {
+        let kitty = "background #1e1e2e\nforeground #cdd6f4\ncolor4 #89b4fa\n";
+        let parsed = parse_external_theme_str(kitty).expect("formato kitty");
+        assert_eq!(parsed.background.as_deref(), Some("#1e1e2e"));
+        assert_eq!(parsed.text.as_deref(), Some("#cdd6f4"));
+        assert_eq!(parsed.accent.as_deref(), Some("#89b4fa"));
+
+        let pywal = "background='#101010'\nforeground='#eeeeee'\n";
+        let parsed = parse_external_theme_str(pywal).expect("formato pywal");
+        assert_eq!(parsed.background.as_deref(), Some("#101010"));
+        assert_eq!(parsed.text.as_deref(), Some("#eeeeee"));
+    }
+
+    #[test]
+    fn unreadable_theme_keeps_toml_error() {
+        let err = parse_external_theme_str("esto no es un tema\n[[roto").expect_err("debe fallar");
+        assert!(err.starts_with("Error en theme.toml"), "{err}");
     }
 }
