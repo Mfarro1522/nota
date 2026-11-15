@@ -1,0 +1,19 @@
+[package]
+name = "nota"
+version = "0.1.0"
+edition = "2021"
+description = "Bloc de notas minimalista, privado y translúcido para Wayland/Linux"
+
+[dependencies]
+iced = { version = "0.14.0", features = ["tokio"] }
+rfd = "0.17"
+encoding_rs = "0.8"
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
+
+[profile.release]
+lto = true
+strip = true
+panic = "abort"
+codegen-units = 1
+opt-level = 3

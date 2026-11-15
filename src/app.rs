@@ -1,0 +1,1591 @@
+//! Estado principal, lógica de actualización, interfaz, atajos y modales de `nota`.
+
+use crate::autosave;
+use crate::config::{
+    self, Config, ExternalTheme, ExternalThemePoll, FileSignature, ThemePreset, THEME_PRESETS,
+};
+use crate::files::{self, DetectedEncoding, LineEnding};
+use crate::theme::{self, Palette};
+use iced::keyboard;
+use iced::widget::{
+    button, column, container, mouse_area, operation, row, rule, scrollable, slider, space,
+    stack, text, text_editor, text_input,
+};
+use iced::{clipboard, event, window, Alignment, Element, Event, Font, Length, Padding, Subscription, Task};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+const AUTOSAVE_DEBOUNCE: Duration = Duration::from_secs(2);
+const UNDO_COALESCE_WINDOW: Duration = Duration::from_millis(500);
+const MAX_HISTORY_ENTRIES: usize = 200;
+
+fn editor_id() -> iced::widget::Id {
+    iced::widget::Id::new("nota_editor")
+}
+
+/// Menú desplegable actualmente abierto en la barra superior.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActiveMenu {
+    File,
+    Edit,
+}
+
+/// Acción diferida cuando hay cambios sin guardar en un archivo con nombre.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PendingAction {
+    CloseWindow(window::Id),
+    ExitApp,
+    NewFile,
+    OpenFile,
+}
+
+/// Entrada de historial para Deshacer / Rehacer.
+#[derive(Debug, Clone, PartialEq)]
+struct HistoryEntry {
+    text: String,
+    cursor: text_editor::Cursor,
+}
+
+/// Pila acotada de Deshacer / Rehacer con agrupación de escritura continua.
+#[derive(Debug, Default)]
+struct UndoStack {
+    undo: Vec<HistoryEntry>,
+    redo: Vec<HistoryEntry>,
+    last_coalesced_at: Option<Instant>,
+}
+
+impl UndoStack {
+    fn clear(&mut self) {
+        self.undo.clear();
+        self.redo.clear();
+        self.last_coalesced_at = None;
+    }
+
+    fn record_edit(
+        &mut self,
+        before: HistoryEntry,
+        is_coalesceable: bool,
+        now: Instant,
+    ) {
+        let should_coalesce = is_coalesceable
+            && self
+                .last_coalesced_at
+                .is_some_and(|prev| now.duration_since(prev) <= UNDO_COALESCE_WINDOW)
+            && !self.undo.is_empty();
+
+        if !should_coalesce {
+            if self.undo.len() >= MAX_HISTORY_ENTRIES {
+                self.undo.remove(0);
+            }
+            self.undo.push(before);
+        }
+
+        self.redo.clear();
+        self.last_coalesced_at = if is_coalesceable { Some(now) } else { None };
+    }
+
+    fn undo(&mut self, current: HistoryEntry) -> Option<HistoryEntry> {
+        let prev = self.undo.pop()?;
+        if self.redo.len() >= MAX_HISTORY_ENTRIES {
+            self.redo.remove(0);
+        }
+        self.redo.push(current);
+        self.last_coalesced_at = None;
+        Some(prev)
+    }
+
+    fn redo(&mut self, current: HistoryEntry) -> Option<HistoryEntry> {
+        let next = self.redo.pop()?;
+        if self.undo.len() >= MAX_HISTORY_ENTRIES {
+            self.undo.remove(0);
+        }
+        self.undo.push(current);
+        self.last_coalesced_at = None;
+        Some(next)
+    }
+
+    fn can_undo(&self) -> bool {
+        !self.undo.is_empty()
+    }
+
+    fn can_redo(&self) -> bool {
+        !self.redo.is_empty()
+    }
+}
+
+/// Mensajes de la aplicación `nota`.
+#[derive(Debug, Clone)]
+pub enum Message {
+    EditorAction(text_editor::Action),
+    ToggleMenu(ActiveMenu),
+    CloseMenu,
+    MenuNew,
+    MenuOpen,
+    MenuSave,
+    MenuSaveAs,
+    MenuSettings,
+    MenuExit,
+    SettingsSelectPreset(ThemePreset),
+    SettingsOpacityChanged(f32),
+    SettingsFontSizeChanged(f32),
+    SettingsFontChanged(String),
+    SettingsColorChanged(ColorField, String),
+    SettingsToggleExternalTheme,
+    SettingsExternalPathChanged(String),
+    SettingsReset,
+    SettingsSave,
+    SettingsCancel,
+    ThemeWatchTick,
+    FilePickedToOpen(Option<PathBuf>),
+    FilePickedToSave(Option<PathBuf>),
+    EditUndo,
+    EditRedo,
+    EditCut,
+    EditCopy,
+    EditPaste,
+    ClipboardReadForPaste(Option<String>),
+    EditSelectAll,
+    WindowEvent(Event),
+    WindowCloseRequested(window::Id),
+    WindowIdResolved(Option<window::Id>),
+    AutosaveTick,
+    ConfirmSaveAndContinue,
+    ConfirmDiscardAndContinue,
+    ConfirmCancel,
+    EscapePressed,
+    Noop,
+}
+
+/// Campo de color editable en la configuración.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ColorField {
+    Background,
+    Text,
+    Accent,
+    Bar,
+}
+
+/// Estado completo de la aplicación.
+pub struct NotaState {
+    config: Config,
+    palette: Palette,
+    font: Font,
+    content: text_editor::Content,
+    current_path: Option<PathBuf>,
+    encoding: DetectedEncoding,
+    line_ending: LineEnding,
+    is_dirty: bool,
+    status_message: Option<String>,
+    line_count: usize,
+    word_count: usize,
+    history: UndoStack,
+    active_menu: Option<ActiveMenu>,
+    pending_action: Option<PendingAction>,
+    show_settings: bool,
+    settings_backup: Option<Config>,
+    external_theme: Option<ExternalTheme>,
+    external_theme_sig: Option<FileSignature>,
+    pending_draft_at: Option<Instant>,
+    window_id: Option<window::Id>,
+}
+
+impl NotaState {
+    /// Inicializa el estado cargando el archivo pasado por CLI o restaurando el borrador.
+    pub fn boot(
+        config: Config,
+        config_warning: Option<String>,
+        cli_path: Option<PathBuf>,
+    ) -> (Self, Task<Message>) {
+        let (external_theme, external_theme_sig, ext_warn) =
+            load_initial_external_theme(&config);
+        let effective_ext = if config.follow_external_theme {
+            external_theme.as_ref()
+        } else {
+            None
+        };
+        let palette = Palette::from_effective(&config, effective_ext);
+        let font = theme::resolve_font(
+            effective_ext
+                .and_then(|t| t.font.as_deref())
+                .unwrap_or(&config.font),
+        );
+
+        let mut initial_text = String::new();
+        let mut current_path = None;
+        let mut encoding = DetectedEncoding::Utf8;
+        let mut line_ending = LineEnding::Lf;
+        let mut status_message = config_warning.or(ext_warn);
+
+        if let Some(path) = cli_path {
+            if path.exists() {
+                match files::load_file(&path) {
+                    Ok(loaded) => {
+                        initial_text = loaded.content;
+                        encoding = loaded.encoding;
+                        line_ending = loaded.line_ending;
+                        current_path = Some(path);
+                    }
+                    Err(err) => {
+                        status_message = Some(err);
+                    }
+                }
+            } else {
+                current_path = Some(path);
+                status_message = Some("Archivo nuevo (se creará al guardar)".to_string());
+            }
+        } else {
+            match autosave::load_draft() {
+                Ok(Some(draft)) => {
+                    initial_text = draft;
+                    if !initial_text.is_empty() {
+                        status_message = status_message.or_else(|| {
+                            Some("Borrador restaurado".to_string())
+                        });
+                    }
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    status_message = status_message.or(Some(err));
+                }
+            }
+        }
+
+        let content = text_editor::Content::with_text(&initial_text);
+        let line_count = content.line_count();
+        let word_count = count_words(&initial_text);
+
+        let state = Self {
+            config,
+            palette,
+            font,
+            content,
+            current_path,
+            encoding,
+            line_ending,
+            is_dirty: false,
+            status_message,
+            line_count,
+            word_count,
+            history: UndoStack::default(),
+            active_menu: None,
+            pending_action: None,
+            show_settings: false,
+            settings_backup: None,
+            external_theme,
+            external_theme_sig,
+            pending_draft_at: None,
+            window_id: None,
+        };
+
+        let init_task = Task::batch([
+            window::oldest().map(Message::WindowIdResolved),
+            operation::focus(editor_id()),
+        ]);
+
+        (state, init_task)
+    }
+
+    /// Título de ventana dinámico: `nombre-archivo — nota`, con `*` si hay cambios sin guardar.
+    pub fn title(&self) -> String {
+        let name = self
+            .current_path
+            .as_deref()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            .unwrap_or("Sin título");
+
+        let dirty_marker = if self.is_dirty { "*" } else { "" };
+        format!("{dirty_marker}{name} — nota")
+    }
+
+    /// Suscripciones activas: cierre de ventana, teclado global (cuando el editor no tiene foco) y timer de borrador.
+    pub fn subscription(&self) -> Subscription<Message> {
+        let mut subs = vec![
+            window::close_requests().map(Message::WindowCloseRequested),
+            event::listen().map(Message::WindowEvent),
+        ];
+
+        if self.pending_draft_at.is_some() && self.current_path.is_none() {
+            subs.push(
+                iced::time::every(Duration::from_millis(400)).map(|_| Message::AutosaveTick),
+            );
+        }
+
+        if self.config.follow_external_theme {
+            subs.push(
+                iced::time::every(Duration::from_millis(750)).map(|_| Message::ThemeWatchTick),
+            );
+        }
+
+        Subscription::batch(subs)
+    }
+
+    /// Procesa un mensaje y actualiza el estado.
+    pub fn update(&mut self, message: Message) -> Task<Message> {
+        match message {
+            Message::WindowIdResolved(id) => {
+                if self.window_id.is_none() {
+                    self.window_id = id;
+                }
+                Task::none()
+            }
+            Message::EditorAction(action) => {
+                self.active_menu = None;
+                let is_edit = action.is_edit();
+
+                if is_edit {
+                    let before_text = self.content.text();
+                    let before_cursor = self.content.cursor();
+                    let coalesceable = is_coalesceable_edit(&action);
+
+                    self.content.perform(action);
+
+                    let after_text = self.content.text();
+                    if after_text != before_text {
+                        self.history.record_edit(
+                            HistoryEntry {
+                                text: before_text,
+                                cursor: before_cursor,
+                            },
+                            coalesceable,
+                            Instant::now(),
+                        );
+                        self.on_buffer_mutated(&after_text);
+                    }
+                } else {
+                    self.content.perform(action);
+                }
+
+                Task::none()
+            }
+            Message::ToggleMenu(menu) => {
+                if self.pending_action.is_some() || self.show_settings {
+                    return Task::none();
+                }
+                self.active_menu = if self.active_menu == Some(menu) {
+                    None
+                } else {
+                    Some(menu)
+                };
+                Task::none()
+            }
+            Message::CloseMenu => {
+                self.active_menu = None;
+                operation::focus(editor_id())
+            }
+            Message::MenuNew => {
+                self.active_menu = None;
+                if self.needs_save_confirmation() {
+                    self.pending_action = Some(PendingAction::NewFile);
+                    Task::none()
+                } else {
+                    self.reset_to_untitled();
+                    operation::focus(editor_id())
+                }
+            }
+            Message::MenuOpen => {
+                self.active_menu = None;
+                if self.needs_save_confirmation() {
+                    self.pending_action = Some(PendingAction::OpenFile);
+                    Task::none()
+                } else {
+                    self.pick_file_to_open()
+                }
+            }
+            Message::MenuSave => {
+                self.active_menu = None;
+                self.save_current_or_prompt()
+            }
+            Message::MenuSaveAs => {
+                self.active_menu = None;
+                self.pick_file_to_save()
+            }
+            Message::MenuSettings => {
+                self.active_menu = None;
+                if self.pending_action.is_some() {
+                    return Task::none();
+                }
+                if !self.show_settings {
+                    self.settings_backup = Some(self.config.clone());
+                    self.show_settings = true;
+                }
+                Task::none()
+            }
+            Message::SettingsSelectPreset(preset) => {
+                self.config.follow_external_theme = false;
+                self.config.colors = preset.to_colors();
+                self.refresh_appearance();
+                Task::none()
+            }
+            Message::SettingsOpacityChanged(opacity) => {
+                self.config.opacity = opacity.clamp(0.05, 1.0);
+                self.refresh_appearance();
+                Task::none()
+            }
+            Message::SettingsFontSizeChanged(size) => {
+                self.config.font_size = size.clamp(8.0, 48.0);
+                Task::none()
+            }
+            Message::SettingsFontChanged(font_name) => {
+                self.config.font = font_name;
+                self.refresh_appearance();
+                Task::none()
+            }
+            Message::SettingsColorChanged(field, value) => {
+                self.config.follow_external_theme = false;
+                match field {
+                    ColorField::Background => self.config.colors.background = value,
+                    ColorField::Text => self.config.colors.text = value,
+                    ColorField::Accent => self.config.colors.accent = value,
+                    ColorField::Bar => self.config.colors.bar = value,
+                }
+                self.refresh_appearance();
+                Task::none()
+            }
+            Message::SettingsToggleExternalTheme => {
+                self.config.follow_external_theme = !self.config.follow_external_theme;
+                if self.config.follow_external_theme {
+                    self.external_theme_sig = None;
+                    self.poll_external_theme_now();
+                } else {
+                    self.refresh_appearance();
+                }
+                Task::none()
+            }
+            Message::SettingsExternalPathChanged(path) => {
+                self.config.external_theme_path = path;
+                self.external_theme_sig = None;
+                self.external_theme = None;
+                if self.config.follow_external_theme {
+                    self.poll_external_theme_now();
+                } else {
+                    self.refresh_appearance();
+                }
+                Task::none()
+            }
+            Message::SettingsReset => {
+                self.config = Config::default();
+                self.external_theme_sig = None;
+                self.poll_external_theme_now();
+                self.refresh_appearance();
+                Task::none()
+            }
+            Message::SettingsSave => {
+                self.config = self.config.clone().sanitized();
+                if self.config.follow_external_theme {
+                    self.external_theme_sig = None;
+                    self.poll_external_theme_now();
+                }
+                self.refresh_appearance();
+                match config::save_config(&self.config) {
+                    Ok(()) => {
+                        self.status_message = Some("Configuración guardada".to_string());
+                    }
+                    Err(err) => {
+                        self.status_message = Some(err);
+                    }
+                }
+                self.show_settings = false;
+                self.settings_backup = None;
+                operation::focus(editor_id())
+            }
+            Message::SettingsCancel => {
+                if let Some(backup) = self.settings_backup.take() {
+                    self.config = backup;
+                    self.external_theme_sig = None;
+                    if self.config.follow_external_theme {
+                        self.poll_external_theme_now();
+                    }
+                    self.refresh_appearance();
+                }
+                self.show_settings = false;
+                operation::focus(editor_id())
+            }
+            Message::ThemeWatchTick => {
+                if self.config.follow_external_theme {
+                    self.poll_external_theme_now();
+                }
+                Task::none()
+            }
+            Message::MenuExit => {
+                self.active_menu = None;
+                if self.needs_save_confirmation() {
+                    self.pending_action = Some(PendingAction::ExitApp);
+                    Task::none()
+                } else {
+                    self.flush_draft_if_untitled();
+                    self.close_main_window()
+                }
+            }
+            Message::WindowCloseRequested(id) => {
+                self.active_menu = None;
+                self.window_id = Some(id);
+                if self.needs_save_confirmation() {
+                    self.pending_action = Some(PendingAction::CloseWindow(id));
+                    Task::none()
+                } else {
+                    self.flush_draft_if_untitled();
+                    window::close(id)
+                }
+            }
+            Message::FilePickedToOpen(maybe_path) => {
+                if let Some(path) = maybe_path {
+                    self.load_path(path);
+                }
+                operation::focus(editor_id())
+            }
+            Message::FilePickedToSave(maybe_path) => {
+                if let Some(path) = maybe_path {
+                    self.write_to_path(path);
+                }
+                operation::focus(editor_id())
+            }
+            Message::EditUndo => {
+                self.active_menu = None;
+                let current = HistoryEntry {
+                    text: self.content.text(),
+                    cursor: self.content.cursor(),
+                };
+                if let Some(prev) = self.history.undo(current) {
+                    self.apply_history_snapshot(prev);
+                }
+                operation::focus(editor_id())
+            }
+            Message::EditRedo => {
+                self.active_menu = None;
+                let current = HistoryEntry {
+                    text: self.content.text(),
+                    cursor: self.content.cursor(),
+                };
+                if let Some(next) = self.history.redo(current) {
+                    self.apply_history_snapshot(next);
+                }
+                operation::focus(editor_id())
+            }
+            Message::EditCopy => {
+                self.active_menu = None;
+                let task = if let Some(selected) = self.content.selection() {
+                    clipboard::write(selected)
+                } else {
+                    Task::none()
+                };
+                Task::batch([task, operation::focus(editor_id())])
+            }
+            Message::EditCut => {
+                self.active_menu = None;
+                if let Some(selected) = self.content.selection() {
+                    let before = HistoryEntry {
+                        text: self.content.text(),
+                        cursor: self.content.cursor(),
+                    };
+                    self.content
+                        .perform(text_editor::Action::Edit(text_editor::Edit::Delete));
+                    let after_text = self.content.text();
+                    if after_text != before.text {
+                        self.history.record_edit(before, false, Instant::now());
+                        self.on_buffer_mutated(&after_text);
+                    }
+                    Task::batch([clipboard::write(selected), operation::focus(editor_id())])
+                } else {
+                    operation::focus(editor_id())
+                }
+            }
+            Message::EditPaste => {
+                self.active_menu = None;
+                clipboard::read().map(Message::ClipboardReadForPaste)
+            }
+            Message::ClipboardReadForPaste(maybe_text) => {
+                if let Some(clip_text) = maybe_text {
+                    let normalized = files::normalize_to_lf(&clip_text);
+                    let before = HistoryEntry {
+                        text: self.content.text(),
+                        cursor: self.content.cursor(),
+                    };
+                    self.content
+                        .perform(text_editor::Action::Edit(text_editor::Edit::Paste(
+                            Arc::new(normalized),
+                        )));
+                    let after_text = self.content.text();
+                    if after_text != before.text {
+                        self.history.record_edit(before, false, Instant::now());
+                        self.on_buffer_mutated(&after_text);
+                    }
+                }
+                operation::focus(editor_id())
+            }
+            Message::EditSelectAll => {
+                self.active_menu = None;
+                self.content.perform(text_editor::Action::SelectAll);
+                operation::focus(editor_id())
+            }
+            Message::WindowEvent(event) => {
+                if let Event::Keyboard(keyboard::Event::KeyPressed {
+                    key,
+                    physical_key,
+                    modifiers,
+                    ..
+                }) = event
+                {
+                    let allow_editor_shortcuts =
+                        !self.show_settings && self.pending_action.is_none();
+                    if let Some(msg) = map_global_shortcut(
+                        &key,
+                        physical_key,
+                        modifiers,
+                        allow_editor_shortcuts,
+                    ) {
+                        return self.update(msg);
+                    }
+                }
+                Task::none()
+            }
+            Message::AutosaveTick => {
+                if let Some(last_edit) = self.pending_draft_at {
+                    if last_edit.elapsed() >= AUTOSAVE_DEBOUNCE && self.current_path.is_none() {
+                        self.flush_draft_if_untitled();
+                    }
+                }
+                Task::none()
+            }
+            Message::ConfirmSaveAndContinue => {
+                let Some(action) = self.pending_action else {
+                    return Task::none();
+                };
+                if let Some(path) = self.current_path.clone() {
+                    if self.write_to_path(path) {
+                        self.pending_action = None;
+                        return self.execute_pending_action(action);
+                    }
+                }
+                // Si falló el guardado, mantener el documento abierto y mostrar error en barra de estado.
+                self.pending_action = None;
+                operation::focus(editor_id())
+            }
+            Message::ConfirmDiscardAndContinue => {
+                let Some(action) = self.pending_action.take() else {
+                    return Task::none();
+                };
+                self.execute_pending_action(action)
+            }
+            Message::ConfirmCancel => {
+                self.pending_action = None;
+                operation::focus(editor_id())
+            }
+            Message::EscapePressed => {
+                if self.pending_action.is_some() {
+                    self.pending_action = None;
+                    return operation::focus(editor_id());
+                }
+                if self.show_settings {
+                    return self.update(Message::SettingsCancel);
+                }
+                if self.active_menu.is_some() {
+                    self.active_menu = None;
+                    return operation::focus(editor_id());
+                }
+                Task::none()
+            }
+            Message::Noop => Task::none(),
+        }
+    }
+
+    /// Construye la interfaz principal: barra de menús delgada, área de texto, barra de estado y overlays.
+    pub fn view(&self) -> Element<'_, Message> {
+        let menu_bar = self.view_menu_bar();
+
+        let editor = text_editor(&self.content)
+            .id(editor_id())
+            .placeholder("Escribe aquí...")
+            .font(self.font)
+            .size(self.effective_font_size())
+            .padding(Padding::from([14, 18]))
+            .height(Length::Fill)
+            .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
+            .style(theme::editor_style(self.palette))
+            .key_binding(editor_key_binding)
+            .on_action(Message::EditorAction);
+
+        let status_bar = self.view_status_bar();
+
+        let main_layout = column![
+            menu_bar,
+            rule::horizontal(1),
+            container(editor).width(Length::Fill).height(Length::Fill),
+            rule::horizontal(1),
+            status_bar,
+        ]
+        .width(Length::Fill)
+        .height(Length::Fill);
+
+        let base = container(main_layout)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .style(theme::root_container(self.palette));
+
+        let mut layers: Vec<Element<'_, Message>> = vec![base.into()];
+
+        if let Some(menu) = self.active_menu {
+            layers.push(self.view_menu_overlay(menu));
+        }
+
+        if self.show_settings {
+            layers.push(self.view_settings_modal());
+        }
+
+        if let Some(pending) = self.pending_action {
+            layers.push(self.view_confirm_modal(pending));
+        }
+
+        stack(layers)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into()
+    }
+
+    fn view_menu_bar(&self) -> Element<'_, Message> {
+        let file_btn = self.menu_bar_button("Archivo", ActiveMenu::File);
+        let edit_btn = self.menu_bar_button("Editar", ActiveMenu::Edit);
+        let view_btn = self.disabled_menu_bar_button("Ver");
+        let search_btn = self.disabled_menu_bar_button("Buscar");
+        let help_btn = self.disabled_menu_bar_button("Ayuda");
+
+        let items = row![file_btn, edit_btn, view_btn, search_btn, help_btn]
+            .spacing(4)
+            .align_y(Alignment::Center);
+
+        container(items)
+            .width(Length::Fill)
+            .padding(Padding::from([4, 10]))
+            .style(theme::bar_container(self.palette))
+            .into()
+    }
+
+    fn menu_bar_button<'a>(&self, label: &'a str, menu: ActiveMenu) -> Element<'a, Message> {
+        let active = self.active_menu == Some(menu);
+        button(text(label).size(13))
+            .padding(Padding::from([4, 10]))
+            .style(theme::menu_button_style(self.palette, active, false))
+            .on_press(Message::ToggleMenu(menu))
+            .into()
+    }
+
+    fn disabled_menu_bar_button<'a>(&self, label: &'a str) -> Element<'a, Message> {
+        button(text(label).size(13))
+            .padding(Padding::from([4, 10]))
+            .style(theme::menu_button_style(self.palette, false, true))
+            .into()
+    }
+
+    fn view_menu_overlay(&self, menu: ActiveMenu) -> Element<'_, Message> {
+        let dropdown_items: Element<'_, Message> = match menu {
+            ActiveMenu::File => column![
+                self.dropdown_item("Nuevo", "Ctrl+N", true, Message::MenuNew),
+                self.dropdown_item("Abrir...", "Ctrl+O", true, Message::MenuOpen),
+                rule::horizontal(1),
+                self.dropdown_item("Guardar", "Ctrl+S", true, Message::MenuSave),
+                self.dropdown_item("Guardar como...", "Ctrl+Shift+S", true, Message::MenuSaveAs),
+                rule::horizontal(1),
+                self.dropdown_item("Configuración...", "Ctrl+,", true, Message::MenuSettings),
+                rule::horizontal(1),
+                self.dropdown_item("Salir", "Ctrl+Q", true, Message::MenuExit),
+            ]
+            .spacing(2)
+            .width(235)
+            .into(),
+            ActiveMenu::Edit => {
+                let has_selection = self.content.selection().is_some();
+                column![
+                    self.dropdown_item(
+                        "Deshacer",
+                        "Ctrl+Z",
+                        self.history.can_undo(),
+                        Message::EditUndo
+                    ),
+                    self.dropdown_item(
+                        "Rehacer",
+                        "Ctrl+Y",
+                        self.history.can_redo(),
+                        Message::EditRedo
+                    ),
+                    rule::horizontal(1),
+                    self.dropdown_item("Cortar", "Ctrl+X", has_selection, Message::EditCut),
+                    self.dropdown_item("Copiar", "Ctrl+C", has_selection, Message::EditCopy),
+                    self.dropdown_item("Pegar", "Ctrl+V", true, Message::EditPaste),
+                    rule::horizontal(1),
+                    self.dropdown_item(
+                        "Seleccionar todo",
+                        "Ctrl+A",
+                        true,
+                        Message::EditSelectAll
+                    ),
+                ]
+                .spacing(2)
+                .width(235)
+                .into()
+            }
+        };
+
+        let popup = mouse_area(
+            container(dropdown_items)
+                .padding(6)
+                .style(theme::popup_container(self.palette)),
+        )
+        .on_press(Message::Noop);
+
+        let left_offset = match menu {
+            ActiveMenu::File => 10.0,
+            ActiveMenu::Edit => 78.0,
+        };
+
+        let positioned = container(
+            row![space().width(left_offset), popup],
+        )
+        .padding(Padding::from([34, 0]))
+        .width(Length::Fill)
+        .height(Length::Fill);
+
+        // Un click fuera del desplegable cierra el menú.
+        mouse_area(positioned)
+            .on_press(Message::CloseMenu)
+            .into()
+    }
+
+    fn dropdown_item<'a>(
+        &self,
+        label: &'a str,
+        shortcut: &'a str,
+        enabled: bool,
+        msg: Message,
+    ) -> Element<'a, Message> {
+        let shortcut_color = self.palette.text_muted;
+        let label_row = row![
+            text(label).size(13),
+            space::horizontal(),
+            text(shortcut).size(12).color(shortcut_color),
+        ]
+        .width(Length::Fill)
+        .align_y(Alignment::Center);
+
+        let btn = button(label_row)
+            .width(Length::Fill)
+            .padding(Padding::from([6, 10]))
+            .style(theme::menu_button_style(self.palette, false, !enabled));
+
+        if enabled {
+            btn.on_press(msg).into()
+        } else {
+            btn.into()
+        }
+    }
+
+    fn view_status_bar(&self) -> Element<'_, Message> {
+        let encoding = self.encoding.label();
+        let opacity_pct = self.effective_opacity_percent();
+        let left_info = format!(
+            "{encoding} · Líneas: {} · Palabras: {} · {opacity_pct}%",
+            self.line_count, self.word_count
+        );
+
+        let mut bar_row = row![text(left_info).size(12).color(self.palette.text_muted)]
+            .align_y(Alignment::Center)
+            .width(Length::Fill);
+
+        if let Some(status) = &self.status_message {
+            bar_row = bar_row
+                .push(space::horizontal())
+                .push(text(status).size(12).color(self.palette.accent_opaque));
+        }
+
+        container(bar_row)
+            .width(Length::Fill)
+            .padding(Padding::from([5, 14]))
+            .style(theme::bar_container(self.palette))
+            .into()
+    }
+
+    fn view_confirm_modal(&self, _pending: PendingAction) -> Element<'_, Message> {
+        let file_name = self
+            .current_path
+            .as_deref()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            .unwrap_or("el archivo");
+
+        let card = container(
+            column![
+                text("Cambios sin guardar").size(16),
+                text(format!(
+                    "¿Deseas guardar los cambios en «{file_name}» antes de continuar?"
+                ))
+                .size(13)
+                .color(self.palette.text_muted),
+                row![
+                    space::horizontal(),
+                    button(text("Cancelar").size(13))
+                        .padding(Padding::from([7, 14]))
+                        .style(theme::modal_button_style(self.palette, false, false))
+                        .on_press(Message::ConfirmCancel),
+                    button(text("Descartar").size(13))
+                        .padding(Padding::from([7, 14]))
+                        .style(theme::modal_button_style(self.palette, false, true))
+                        .on_press(Message::ConfirmDiscardAndContinue),
+                    button(text("Guardar").size(13))
+                        .padding(Padding::from([7, 14]))
+                        .style(theme::modal_button_style(self.palette, true, false))
+                        .on_press(Message::ConfirmSaveAndContinue),
+                ]
+                .spacing(8)
+                .width(Length::Fill),
+            ]
+            .spacing(14)
+            .width(380),
+        )
+        .padding(20)
+        .style(theme::popup_container(self.palette));
+
+        mouse_area(
+            container(card)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .center_x(Length::Fill)
+                .center_y(Length::Fill)
+                .style(theme::modal_backdrop()),
+        )
+        .on_press(Message::Noop)
+        .into()
+    }
+
+    fn view_settings_modal(&self) -> Element<'_, Message> {
+        let mut preset_rows = column![].spacing(6);
+        for chunk in THEME_PRESETS.chunks(3) {
+            let mut row_items = row![].spacing(6).width(Length::Fill);
+            for preset in chunk {
+                row_items = row_items.push(self.settings_theme_chip(*preset));
+            }
+            preset_rows = preset_rows.push(row_items);
+        }
+
+        let opacity_pct = self.config.opacity_percent();
+        let opacity_row = row![
+            slider(0.05..=1.0, self.config.opacity, Message::SettingsOpacityChanged)
+                .step(0.01_f32)
+                .width(Length::Fill)
+                .style(theme::slider_style(self.palette)),
+            text(format!("{opacity_pct}%")).size(12).width(42),
+        ]
+        .spacing(10)
+        .align_y(Alignment::Center);
+
+        let font_size_int = self.config.font_size.round();
+        let font_size_row = row![
+            button(text("-").size(13))
+                .padding(Padding::from([4, 10]))
+                .style(theme::chip_button_style(self.palette, false))
+                .on_press(Message::SettingsFontSizeChanged(self.config.font_size - 1.0)),
+            slider(8.0..=48.0, self.config.font_size, Message::SettingsFontSizeChanged)
+                .step(1.0_f32)
+                .width(Length::Fill)
+                .style(theme::slider_style(self.palette)),
+            button(text("+").size(13))
+                .padding(Padding::from([4, 10]))
+                .style(theme::chip_button_style(self.palette, false))
+                .on_press(Message::SettingsFontSizeChanged(self.config.font_size + 1.0)),
+            text(format!("{font_size_int:.0} px")).size(12).width(44),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+
+        let font_chips = row![
+            self.settings_font_chip("monospace"),
+            self.settings_font_chip("sans-serif"),
+            self.settings_font_chip("serif"),
+        ]
+        .spacing(6);
+
+        let font_input = text_input("Ej: JetBrains Mono, Fira Code", &self.config.font)
+            .on_input(Message::SettingsFontChanged)
+            .padding(Padding::from([7, 10]))
+            .size(13)
+            .style(theme::text_input_style(self.palette));
+
+        let color_grid = column![
+            row![
+                self.settings_color_field("Fondo", ColorField::Background, &self.config.colors.background),
+                self.settings_color_field("Texto", ColorField::Text, &self.config.colors.text),
+            ]
+            .spacing(10),
+            row![
+                self.settings_color_field("Acento", ColorField::Accent, &self.config.colors.accent),
+                self.settings_color_field("Barra", ColorField::Bar, &self.config.colors.bar),
+            ]
+            .spacing(10),
+        ]
+        .spacing(8);
+
+        let ext_active = self.config.follow_external_theme;
+        let ext_status = if !ext_active {
+            "Desactivado (usando tema de la app)"
+        } else if self.external_theme.is_some() {
+            "Activo (aplicando theme.toml en vivo)"
+        } else {
+            "Esperando archivo (~/.config/nota/theme.toml)"
+        };
+
+        let ext_section = column![
+            row![
+                text("Tema externo en vivo").size(12).color(self.palette.text_muted),
+                space::horizontal(),
+                button(text(if ext_active { "Activado" } else { "Desactivado" }).size(12))
+                    .padding(Padding::from([4, 10]))
+                    .style(theme::chip_button_style(self.palette, ext_active))
+                    .on_press(Message::SettingsToggleExternalTheme),
+            ]
+            .align_y(Alignment::Center),
+            text(ext_status).size(11).color(self.palette.accent_opaque),
+            text_input(
+                "Ruta opcional (por defecto ~/.config/nota/theme.toml)",
+                &self.config.external_theme_path,
+            )
+            .on_input(Message::SettingsExternalPathChanged)
+            .padding(Padding::from([6, 10]))
+            .size(12)
+            .style(theme::text_input_style(self.palette)),
+        ]
+        .spacing(6);
+
+        let body = scrollable(
+            column![
+                ext_section,
+                rule::horizontal(1),
+                text("Tema").size(12).color(self.palette.text_muted),
+                preset_rows,
+                rule::horizontal(1),
+                text("Opacidad del fondo").size(12).color(self.palette.text_muted),
+                opacity_row,
+                text("Tamaño de texto").size(12).color(self.palette.text_muted),
+                font_size_row,
+                text("Fuente").size(12).color(self.palette.text_muted),
+                font_chips,
+                font_input,
+                rule::horizontal(1),
+                text("Colores (hex #RRGGBB)").size(12).color(self.palette.text_muted),
+                color_grid,
+            ]
+            .spacing(10)
+            .padding(Padding::new(0.0).right(8.0)),
+        )
+        .width(Length::Fill)
+        .height(Length::Fill);
+
+        let card = container(
+            column![
+                row![
+                    text("Configuración").size(16),
+                    space::horizontal(),
+                    text("Vista previa en vivo")
+                        .size(12)
+                        .color(self.palette.accent_opaque),
+                ]
+                .align_y(Alignment::Center),
+                body,
+                rule::horizontal(1),
+                row![
+                    button(text("Restablecer").size(13))
+                        .padding(Padding::from([7, 12]))
+                        .style(theme::modal_button_style(self.palette, false, false))
+                        .on_press(Message::SettingsReset),
+                    space::horizontal(),
+                    button(text("Cancelar").size(13))
+                        .padding(Padding::from([7, 14]))
+                        .style(theme::modal_button_style(self.palette, false, false))
+                        .on_press(Message::SettingsCancel),
+                    button(text("Guardar").size(13))
+                        .padding(Padding::from([7, 14]))
+                        .style(theme::modal_button_style(self.palette, true, false))
+                        .on_press(Message::SettingsSave),
+                ]
+                .spacing(8)
+                .width(Length::Fill),
+            ]
+            .spacing(12)
+            .width(Length::Fill)
+            .height(Length::Fill),
+        )
+        .width(450)
+        .height(Length::Fill)
+        .max_height(490)
+        .padding(18)
+        .style(theme::popup_container(self.palette));
+
+        mouse_area(
+            container(card)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .padding(24)
+                .center_x(Length::Fill)
+                .center_y(Length::Fill)
+                .style(theme::transparent_backdrop()),
+        )
+        .on_press(Message::Noop)
+        .into()
+    }
+
+    fn settings_theme_chip(&self, preset: ThemePreset) -> Element<'_, Message> {
+        let selected = self.config.colors == preset.to_colors();
+        let bg = theme::parse_hex_color(preset.background, self.palette.bar_opaque);
+        let accent = theme::parse_hex_color(preset.accent, self.palette.accent_opaque);
+
+        let content = row![
+            container(space().width(10).height(10))
+                .style(theme::swatch_container(bg, accent)),
+            text(preset.name).size(12),
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center);
+
+        button(content)
+            .width(Length::Fill)
+            .padding(Padding::from([6, 8]))
+            .style(theme::chip_button_style(self.palette, selected))
+            .on_press(Message::SettingsSelectPreset(preset))
+            .into()
+    }
+
+    fn settings_font_chip(&self, name: &'static str) -> Element<'_, Message> {
+        let selected = self.config.font.trim().eq_ignore_ascii_case(name);
+        button(text(name).size(12))
+            .padding(Padding::from([5, 10]))
+            .style(theme::chip_button_style(self.palette, selected))
+            .on_press(Message::SettingsFontChanged(name.to_string()))
+            .into()
+    }
+
+    fn settings_color_field<'a>(
+        &self,
+        label: &'a str,
+        field: ColorField,
+        value: &str,
+    ) -> Element<'a, Message> {
+        let preview = theme::parse_hex_color(value, self.palette.bar_opaque);
+        row![
+            container(space().width(16).height(16))
+                .style(theme::swatch_container(preview, self.palette.border_subtle)),
+            text(label).size(12).width(44).color(self.palette.text_muted),
+            text_input("#RRGGBB", value)
+                .on_input(move |v| Message::SettingsColorChanged(field, v))
+                .padding(Padding::from([5, 8]))
+                .size(12)
+                .width(Length::Fill)
+                .style(theme::text_input_style(self.palette)),
+        ]
+        .spacing(6)
+        .width(Length::Fill)
+        .align_y(Alignment::Center)
+        .into()
+    }
+
+    fn refresh_appearance(&mut self) {
+        let ext = if self.config.follow_external_theme {
+            self.external_theme.as_ref()
+        } else {
+            None
+        };
+        self.palette = Palette::from_effective(&self.config, ext);
+        let font_name = ext
+            .and_then(|t| t.font.as_deref())
+            .unwrap_or(&self.config.font);
+        self.font = theme::resolve_font(font_name);
+    }
+
+    fn effective_font_size(&self) -> f32 {
+        if self.config.follow_external_theme {
+            if let Some(size) = self.external_theme.as_ref().and_then(|t| t.font_size) {
+                return size;
+            }
+        }
+        self.config.font_size
+    }
+
+    fn effective_opacity_percent(&self) -> u8 {
+        let opacity = if self.config.follow_external_theme {
+            self.external_theme
+                .as_ref()
+                .and_then(|t| t.opacity)
+                .unwrap_or(self.config.opacity)
+        } else {
+            self.config.opacity
+        };
+        (opacity.clamp(0.05, 1.0) * 100.0).round() as u8
+    }
+
+    fn poll_external_theme_now(&mut self) {
+        let Ok(path) = config::resolve_external_theme_path(&self.config) else {
+            return;
+        };
+
+        match config::poll_external_theme(&path, self.external_theme_sig) {
+            ExternalThemePoll::Unchanged => {}
+            ExternalThemePoll::Missing => {
+                if self.external_theme.is_some() || self.external_theme_sig.is_some() {
+                    self.external_theme = None;
+                    self.external_theme_sig = None;
+                    self.refresh_appearance();
+                }
+            }
+            ExternalThemePoll::Updated(theme, sig) => {
+                self.external_theme = Some(theme);
+                self.external_theme_sig = Some(sig);
+                self.refresh_appearance();
+            }
+            ExternalThemePoll::Error(err, sig) => {
+                self.external_theme_sig = Some(sig);
+                self.status_message = Some(err);
+            }
+        }
+    }
+
+    /// Color de texto opaco configurado (usado también en el estilo base de la aplicación).
+    pub fn text_color(&self) -> iced::Color {
+        self.palette.text_opaque
+    }
+
+    fn needs_save_confirmation(&self) -> bool {
+        self.current_path.is_some() && self.is_dirty
+    }
+
+    fn on_buffer_mutated(&mut self, text: &str) {
+        self.is_dirty = true;
+        self.line_count = self.content.line_count();
+        self.word_count = count_words(text);
+        self.status_message = None;
+        if self.current_path.is_none() {
+            self.pending_draft_at = Some(Instant::now());
+        }
+    }
+
+    fn apply_history_snapshot(&mut self, entry: HistoryEntry) {
+        let mut next_content = text_editor::Content::with_text(&entry.text);
+        next_content.move_to(entry.cursor);
+        self.content = next_content;
+        self.on_buffer_mutated(&entry.text);
+    }
+
+    fn flush_draft_if_untitled(&mut self) {
+        if self.current_path.is_some() {
+            self.pending_draft_at = None;
+            return;
+        }
+        let text = self.content.text();
+        let res = if text.is_empty() {
+            autosave::delete_draft()
+        } else {
+            autosave::save_draft(&text)
+        };
+        if let Err(err) = res {
+            self.status_message = Some(err);
+        }
+        self.pending_draft_at = None;
+    }
+
+    fn reset_to_untitled(&mut self) {
+        self.content = text_editor::Content::new();
+        self.current_path = None;
+        self.encoding = DetectedEncoding::Utf8;
+        self.line_ending = LineEnding::Lf;
+        self.is_dirty = false;
+        self.line_count = self.content.line_count();
+        self.word_count = 0;
+        self.history.clear();
+        self.pending_draft_at = None;
+        self.status_message = None;
+        if let Err(err) = autosave::delete_draft() {
+            self.status_message = Some(err);
+        }
+    }
+
+    fn load_path(&mut self, path: PathBuf) {
+        match files::load_file(&path) {
+            Ok(loaded) => {
+                self.word_count = count_words(&loaded.content);
+                self.content = text_editor::Content::with_text(&loaded.content);
+                self.line_count = self.content.line_count();
+                self.current_path = Some(path);
+                self.encoding = loaded.encoding;
+                self.line_ending = loaded.line_ending;
+                self.is_dirty = false;
+                self.history.clear();
+                self.pending_draft_at = None;
+                self.status_message = None;
+            }
+            Err(err) => {
+                self.status_message = Some(err);
+            }
+        }
+    }
+
+    fn save_current_or_prompt(&mut self) -> Task<Message> {
+        if let Some(path) = self.current_path.clone() {
+            self.write_to_path(path);
+            operation::focus(editor_id())
+        } else {
+            self.pick_file_to_save()
+        }
+    }
+
+    fn write_to_path(&mut self, path: PathBuf) -> bool {
+        let text = self.content.text();
+        match files::save_file(&path, &text, self.line_ending, self.encoding) {
+            Ok(final_encoding) => {
+                self.current_path = Some(path);
+                self.encoding = final_encoding;
+                self.is_dirty = false;
+                self.pending_draft_at = None;
+                self.status_message = Some("Guardado".to_string());
+                if let Err(err) = autosave::delete_draft() {
+                    self.status_message = Some(err);
+                }
+                true
+            }
+            Err(err) => {
+                self.status_message = Some(err);
+                false
+            }
+        }
+    }
+
+    fn pick_file_to_open(&self) -> Task<Message> {
+        let start_dir = self.initial_dialog_dir();
+        Task::perform(
+            async move {
+                let mut dialog = rfd::AsyncFileDialog::new()
+                    .set_title("Abrir nota")
+                    .add_filter("Texto y Markdown", &["txt", "md", "markdown", "log", "toml"])
+                    .add_filter("Todos los archivos", &["*"]);
+                if let Some(dir) = start_dir {
+                    dialog = dialog.set_directory(dir);
+                }
+                dialog.pick_file().await.map(|handle| handle.path().to_path_buf())
+            },
+            Message::FilePickedToOpen,
+        )
+    }
+
+    fn pick_file_to_save(&self) -> Task<Message> {
+        let start_dir = self.initial_dialog_dir();
+        let default_name = self
+            .current_path
+            .as_deref()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            .unwrap_or("nota.md")
+            .to_string();
+
+        Task::perform(
+            async move {
+                let mut dialog = rfd::AsyncFileDialog::new()
+                    .set_title("Guardar nota")
+                    .set_file_name(&default_name)
+                    .add_filter("Markdown", &["md", "markdown"])
+                    .add_filter("Texto plano", &["txt"])
+                    .add_filter("Todos los archivos", &["*"]);
+                if let Some(dir) = start_dir {
+                    dialog = dialog.set_directory(dir);
+                }
+                dialog.save_file().await.map(|handle| handle.path().to_path_buf())
+            },
+            Message::FilePickedToSave,
+        )
+    }
+
+    fn initial_dialog_dir(&self) -> Option<PathBuf> {
+        self.current_path
+            .as_deref()
+            .and_then(|p| p.parent())
+            .map(PathBuf::from)
+            .or_else(|| std::env::current_dir().ok())
+    }
+
+    fn execute_pending_action(&mut self, action: PendingAction) -> Task<Message> {
+        match action {
+            PendingAction::CloseWindow(id) => window::close(id),
+            PendingAction::ExitApp => self.close_main_window(),
+            PendingAction::NewFile => {
+                self.reset_to_untitled();
+                operation::focus(editor_id())
+            }
+            PendingAction::OpenFile => self.pick_file_to_open(),
+        }
+    }
+
+    fn close_main_window(&self) -> Task<Message> {
+        if let Some(id) = self.window_id {
+            window::close(id)
+        } else {
+            window::oldest().then(|maybe_id| {
+                maybe_id.map_or_else(iced::exit, window::close)
+            })
+        }
+    }
+}
+
+/// Mapea atajos dentro del editor enfocando primero comandos de aplicación y luego atajos estándar de `iced`.
+fn editor_key_binding(key_press: text_editor::KeyPress) -> Option<text_editor::Binding<Message>> {
+    if !matches!(key_press.status, text_editor::Status::Focused { .. }) {
+        return None;
+    }
+
+    if let Some(msg) = map_app_or_undo_shortcut(
+        &key_press.key,
+        key_press.physical_key,
+        key_press.modifiers,
+    ) {
+        return Some(text_editor::Binding::Custom(msg));
+    }
+
+    if matches!(
+        key_press.key.as_ref(),
+        keyboard::Key::Named(keyboard::key::Named::Escape)
+    ) {
+        return Some(text_editor::Binding::Custom(Message::EscapePressed));
+    }
+
+    text_editor::Binding::from_key_press(key_press)
+}
+
+/// Atajos de aplicación y Undo/Redo capturados cuando el editor tiene foco.
+fn map_app_or_undo_shortcut(
+    key: &keyboard::Key,
+    physical_key: keyboard::key::Physical,
+    modifiers: keyboard::Modifiers,
+) -> Option<Message> {
+    if !modifiers.command() || modifiers.alt() {
+        return None;
+    }
+
+    match key.to_latin(physical_key) {
+        Some('n') if !modifiers.shift() => Some(Message::MenuNew),
+        Some('o') if !modifiers.shift() => Some(Message::MenuOpen),
+        Some('s') if modifiers.shift() => Some(Message::MenuSaveAs),
+        Some('s') if !modifiers.shift() => Some(Message::MenuSave),
+        Some('q') if !modifiers.shift() => Some(Message::MenuExit),
+        Some(',') if !modifiers.shift() => Some(Message::MenuSettings),
+        Some('z') if modifiers.shift() => Some(Message::EditRedo),
+        Some('z') if !modifiers.shift() => Some(Message::EditUndo),
+        Some('y') if !modifiers.shift() => Some(Message::EditRedo),
+        _ => None,
+    }
+}
+
+/// Atajos globales cuando el foco no está dentro del editor (p. ej. menús o modal).
+fn map_global_shortcut(
+    key: &keyboard::Key,
+    physical_key: keyboard::key::Physical,
+    modifiers: keyboard::Modifiers,
+    allow_editor_shortcuts: bool,
+) -> Option<Message> {
+    if matches!(key.as_ref(), keyboard::Key::Named(keyboard::key::Named::Escape)) {
+        return Some(Message::EscapePressed);
+    }
+
+    if !allow_editor_shortcuts {
+        return None;
+    }
+
+    if let Some(msg) = map_app_or_undo_shortcut(key, physical_key, modifiers) {
+        return Some(msg);
+    }
+
+    if !modifiers.command() || modifiers.alt() {
+        return None;
+    }
+
+    match key.to_latin(physical_key) {
+        Some('a') if !modifiers.shift() => Some(Message::EditSelectAll),
+        Some('c') if !modifiers.shift() => Some(Message::EditCopy),
+        Some('x') if !modifiers.shift() => Some(Message::EditCut),
+        Some('v') if !modifiers.shift() => Some(Message::EditPaste),
+        _ => None,
+    }
+}
+
+fn is_coalesceable_edit(action: &text_editor::Action) -> bool {
+    matches!(
+        action,
+        text_editor::Action::Edit(text_editor::Edit::Insert(c)) if !c.is_whitespace()
+    )
+}
+
+fn load_initial_external_theme(
+    config: &Config,
+) -> (Option<ExternalTheme>, Option<FileSignature>, Option<String>) {
+    if !config.follow_external_theme {
+        return (None, None, None);
+    }
+    let Ok(path) = config::resolve_external_theme_path(config) else {
+        return (None, None, None);
+    };
+    match config::poll_external_theme(&path, None) {
+        ExternalThemePoll::Updated(theme, sig) => (Some(theme), Some(sig), None),
+        ExternalThemePoll::Error(err, sig) => (None, Some(sig), Some(err)),
+        ExternalThemePoll::Missing | ExternalThemePoll::Unchanged => (None, None, None),
+    }
+}
+
+fn count_words(text: &str) -> usize {
+    text.split_whitespace().count()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cursor_at(line: usize, column: usize) -> text_editor::Cursor {
+        text_editor::Cursor {
+            position: text_editor::Position { line, column },
+            selection: None,
+        }
+    }
+
+    #[test]
+    fn undo_stack_coalesces_typing_and_redoes() {
+        let mut stack = UndoStack::default();
+        let t0 = Instant::now();
+
+        stack.record_edit(
+            HistoryEntry {
+                text: String::new(),
+                cursor: cursor_at(0, 0),
+            },
+            true,
+            t0,
+        );
+        // Segunda letra en < 500ms se agrupa con la primera
+        stack.record_edit(
+            HistoryEntry {
+                text: "h".to_string(),
+                cursor: cursor_at(0, 1),
+            },
+            true,
+            t0 + Duration::from_millis(80),
+        );
+
+        let undone = stack
+            .undo(HistoryEntry {
+                text: "ho".to_string(),
+                cursor: cursor_at(0, 2),
+            })
+            .expect("should undo burst");
+        assert_eq!(undone.text, "");
+
+        let redone = stack.redo(undone).expect("should redo burst");
+        assert_eq!(redone.text, "ho");
+    }
+
+    #[test]
+    fn word_count_handles_whitespace() {
+        assert_eq!(count_words(""), 0);
+        assert_eq!(count_words("   \n\t "), 0);
+        assert_eq!(count_words("hola   mundo\nesto es nota"), 5);
+    }
+}
