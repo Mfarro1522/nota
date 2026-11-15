@@ -1,0 +1,4 @@
+# `cargo run` y `cargo test` usan su propio directorio de config, theme.toml y borrador,
+# para no pisar la versión instalada (AppImage) que usa ~/.config/nota.
+[env]
+NOTA_CONFIG_DIR = { value = "target/nota-dev", relative = true }

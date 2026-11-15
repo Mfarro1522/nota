@@ -1,27 +1,37 @@
 //! Autoguardado de borradores sin título en `~/.local/share/nota/borrador.txt`.
 
+use crate::config;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// Resuelve la ruta del borrador respetando `XDG_DATA_HOME`.
-pub fn draft_path() -> Result<PathBuf, String> {
-    if let Some(xdg) = env::var_os("XDG_DATA_HOME") {
-        let path = PathBuf::from(xdg);
-        if !path.as_os_str().is_empty() {
-            return Ok(path.join("nota").join("borrador.txt"));
-        }
+const DRAFT_FILE: &str = "borrador.txt";
+
+/// Elige la ruta del borrador: `NOTA_CONFIG_DIR`, luego `XDG_DATA_HOME/nota`, luego `HOME/.local/share/nota`.
+fn resolve_draft_path(
+    override_dir: Option<PathBuf>,
+    xdg_data_home: Option<PathBuf>,
+    home: Option<PathBuf>,
+) -> Result<PathBuf, String> {
+    let non_empty = |p: Option<PathBuf>| p.filter(|p| !p.as_os_str().is_empty());
+    if let Some(dir) = non_empty(override_dir) {
+        return Ok(dir.join(DRAFT_FILE));
     }
+    if let Some(xdg) = non_empty(xdg_data_home) {
+        return Ok(xdg.join("nota").join(DRAFT_FILE));
+    }
+    non_empty(home)
+        .map(|home| home.join(".local").join("share").join("nota").join(DRAFT_FILE))
+        .ok_or_else(|| "No se pudo determinar HOME para el borrador".to_string())
+}
 
-    let home = env::var_os("HOME")
-        .filter(|h| !h.is_empty())
-        .ok_or_else(|| "No se pudo determinar HOME para el borrador".to_string())?;
-
-    Ok(PathBuf::from(home)
-        .join(".local")
-        .join("share")
-        .join("nota")
-        .join("borrador.txt"))
+/// Resuelve la ruta del borrador respetando `NOTA_CONFIG_DIR` y `XDG_DATA_HOME`.
+pub fn draft_path() -> Result<PathBuf, String> {
+    resolve_draft_path(
+        config::override_dir(),
+        env::var_os("XDG_DATA_HOME").map(PathBuf::from),
+        env::var_os("HOME").map(PathBuf::from),
+    )
 }
 
 /// Carga un borrador desde `path` si existe.
@@ -72,6 +82,23 @@ pub fn delete_draft() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn draft_follows_nota_config_dir() {
+        let p = |s: &str| Some(PathBuf::from(s));
+        assert_eq!(
+            resolve_draft_path(p("/tmp/nota-dev"), p("/xdg"), p("/home/u")).unwrap(),
+            PathBuf::from("/tmp/nota-dev/borrador.txt")
+        );
+        assert_eq!(
+            resolve_draft_path(p(""), p("/xdg"), p("/home/u")).unwrap(),
+            PathBuf::from("/xdg/nota/borrador.txt")
+        );
+        assert_eq!(
+            resolve_draft_path(None, None, p("/home/u")).unwrap(),
+            PathBuf::from("/home/u/.local/share/nota/borrador.txt")
+        );
+    }
 
     #[test]
     fn save_load_and_delete_draft_cycle() {

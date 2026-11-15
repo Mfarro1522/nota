@@ -203,6 +203,9 @@ pub struct NotaState {
     external_theme_sig: Option<FileSignature>,
     pending_draft_at: Option<Instant>,
     window_id: Option<window::Id>,
+    /// Ruta de `theme.toml` por defecto ya resuelta (cambia con `NOTA_CONFIG_DIR`).
+    default_theme_label: String,
+    theme_path_placeholder: String,
 }
 
 impl NotaState {
@@ -270,6 +273,7 @@ impl NotaState {
         let line_count = content.line_count();
         let word_count = count_words(&initial_text);
         let saved_text = content.text();
+        let default_theme_label = config::default_external_theme_label();
 
         let state = Self {
             config,
@@ -295,6 +299,8 @@ impl NotaState {
             external_theme_sig,
             pending_draft_at: None,
             window_id: None,
+            theme_path_placeholder: format!("Ruta opcional (por defecto {default_theme_label})"),
+            default_theme_label,
         };
 
         let init_task = Task::batch([
@@ -1118,11 +1124,13 @@ impl NotaState {
 
         let ext_active = self.config.follow_external_theme;
         let ext_status = if !ext_active {
-            "Desactivado (usando tema de la app)"
+            "Desactivado (usando tema de la app)".to_string()
         } else if self.external_theme.is_some() {
-            "Activo (aplicando theme.toml en vivo)"
+            "Activo (aplicando theme.toml en vivo)".to_string()
+        } else if self.config.external_theme_path.trim().is_empty() {
+            format!("Esperando archivo ({})", self.default_theme_label)
         } else {
-            "Esperando archivo (~/.config/nota/theme.toml)"
+            "Esperando archivo (ruta personalizada)".to_string()
         };
 
         let ext_section = column![
@@ -1136,10 +1144,7 @@ impl NotaState {
             ]
             .align_y(Alignment::Center),
             text(ext_status).size(11).color(self.palette.accent_opaque),
-            text_input(
-                "Ruta opcional (por defecto ~/.config/nota/theme.toml)",
-                &self.config.external_theme_path,
-            )
+            text_input(&self.theme_path_placeholder, &self.config.external_theme_path)
             .on_input(Message::SettingsExternalPathChanged)
             .padding(Padding::from([6, 10]))
             .size(12)

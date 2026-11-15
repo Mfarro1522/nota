@@ -2,6 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::env;
+use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -145,23 +146,43 @@ impl Config {
     }
 }
 
-/// Resuelve la ruta de configuración respetando `XDG_CONFIG_HOME`.
-pub fn config_path() -> Result<PathBuf, String> {
-    if let Some(xdg) = env::var_os("XDG_CONFIG_HOME") {
-        let path = PathBuf::from(xdg);
-        if !path.as_os_str().is_empty() {
-            return Ok(path.join("nota").join("config.toml"));
-        }
+/// Variable de entorno que aísla una instancia: config, `theme.toml` y borrador viven en ese directorio.
+pub const CONFIG_DIR_ENV: &str = "NOTA_CONFIG_DIR";
+
+/// Directorio indicado en `NOTA_CONFIG_DIR`, si está definido y no vacío.
+pub fn override_dir() -> Option<PathBuf> {
+    non_empty_path(env::var_os(CONFIG_DIR_ENV))
+}
+
+fn non_empty_path(value: Option<OsString>) -> Option<PathBuf> {
+    value.filter(|v| !v.is_empty()).map(PathBuf::from)
+}
+
+/// Elige el directorio de configuración: `NOTA_CONFIG_DIR`, luego `XDG_CONFIG_HOME/nota`, luego `HOME/.config/nota`.
+fn resolve_config_dir(
+    override_dir: Option<OsString>,
+    xdg_config_home: Option<OsString>,
+    home: Option<OsString>,
+) -> Result<PathBuf, String> {
+    if let Some(dir) = non_empty_path(override_dir) {
+        return Ok(dir);
     }
+    if let Some(xdg) = non_empty_path(xdg_config_home) {
+        return Ok(xdg.join("nota"));
+    }
+    non_empty_path(home)
+        .map(|home| home.join(".config").join("nota"))
+        .ok_or_else(|| "No se pudo determinar HOME para config.toml".to_string())
+}
 
-    let home = env::var_os("HOME")
-        .filter(|h| !h.is_empty())
-        .ok_or_else(|| "No se pudo determinar HOME para config.toml".to_string())?;
-
-    Ok(PathBuf::from(home)
-        .join(".config")
-        .join("nota")
-        .join("config.toml"))
+/// Resuelve la ruta de configuración respetando `NOTA_CONFIG_DIR` y `XDG_CONFIG_HOME`.
+pub fn config_path() -> Result<PathBuf, String> {
+    let dir = resolve_config_dir(
+        env::var_os(CONFIG_DIR_ENV),
+        env::var_os("XDG_CONFIG_HOME"),
+        env::var_os("HOME"),
+    )?;
+    Ok(dir.join("config.toml"))
 }
 
 /// Parsea una cadena TOML y aplica saneamiento de rangos.
@@ -446,6 +467,22 @@ pub fn resolve_external_theme_path(config: &Config) -> Result<PathBuf, String> {
     Ok(dir.join("theme.toml"))
 }
 
+/// Ruta de `theme.toml` cuando `external_theme_path` está vacío, para mostrarla en la interfaz.
+pub fn default_external_theme_label() -> String {
+    resolve_external_theme_path(&Config::default()).map_or_else(
+        |_| "~/.config/nota/theme.toml".to_string(),
+        |path| {
+            let shown = path.display().to_string();
+            match env::var("HOME") {
+                Ok(home) if !home.is_empty() && shown.starts_with(&home) => {
+                    format!("~{}", &shown[home.len()..])
+                }
+                _ => shown,
+            }
+        },
+    )
+}
+
 /// Comprueba si el archivo de tema externo cambió respecto a `last_sig`.
 pub fn poll_external_theme(
     path: &Path,
@@ -600,6 +637,24 @@ blue = "#89b4fa"
         assert_eq!(parsed_ala.background.as_deref(), Some("#11111b"));
         assert_eq!(parsed_ala.text.as_deref(), Some("#cdd6f4"));
         assert_eq!(parsed_ala.accent.as_deref(), Some("#89b4fa"));
+    }
+
+    #[test]
+    fn config_dir_prefers_nota_config_dir() {
+        let os = |s: &str| Some(OsString::from(s));
+        assert_eq!(
+            resolve_config_dir(os("/tmp/nota-dev"), os("/xdg"), os("/home/u")).unwrap(),
+            PathBuf::from("/tmp/nota-dev")
+        );
+        assert_eq!(
+            resolve_config_dir(os(""), os("/xdg"), os("/home/u")).unwrap(),
+            PathBuf::from("/xdg/nota")
+        );
+        assert_eq!(
+            resolve_config_dir(None, None, os("/home/u")).unwrap(),
+            PathBuf::from("/home/u/.config/nota")
+        );
+        assert!(resolve_config_dir(None, None, None).is_err());
     }
 
     #[test]
