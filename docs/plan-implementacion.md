@@ -1,6 +1,6 @@
 # Plan de Implementación — `nota` (Fase 1, Revisado)
 
-Basado en el plan general archivado en [docs/archive/plan.md](file:///home/mauricio/Documentos/vive/experimentos/test/agy/rustnotes/docs/archive/plan.md).
+Basado en el plan general archivado en [docs/archive/plan.md](file:///home/mauricio/Documentos/proyectos/test/agy/rustnotes/docs/archive/plan.md).
 
 ---
 
