@@ -4,6 +4,7 @@ mod app;
 mod autosave;
 mod config;
 mod files;
+mod markdown;
 mod spell;
 mod theme;
 

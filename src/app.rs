@@ -5,12 +5,13 @@ use crate::config::{
     self, Config, ExternalTheme, ExternalThemePoll, FileSignature, ThemePreset, THEME_PRESETS,
 };
 use crate::files::{self, DetectedEncoding, LineEnding};
+use crate::markdown as md_preview;
 use crate::spell::{self, SpellDict, SpellHighlighter, SpellSettings};
 use crate::theme::{self, Palette};
 use iced::keyboard;
 use iced::widget::{
-    button, column, container, mouse_area, operation, row, rule, scrollable, slider, space,
-    stack, text, text_editor, text_input,
+    button, checkbox, column, container, markdown, mouse_area, operation, row, rule, scrollable,
+    slider, space, stack, text, text_editor, text_input,
 };
 use iced::{clipboard, event, mouse, window, Alignment, Element, Event, Font, Length, Padding, Subscription, Task};
 use std::path::PathBuf;
@@ -176,6 +177,7 @@ pub enum Message {
     SpellToggle,
     SpellLoaded(Result<SpellDict, String>),
     SpellSuggested(String, Vec<String>),
+    ToggleMarkdown,
     Noop,
 }
 
@@ -234,6 +236,10 @@ pub struct NotaState {
     /// Desplazamiento acumulado que todavía no llega a un paso de zoom (ruedas de alta resolución y touchpads).
     zoom_accum: f32,
     spell: SpellState,
+    /// Vista formateada activada con el interruptor «Format» (solo para documentos Markdown).
+    markdown_mode: bool,
+    /// Markdown ya parseado mientras la vista formateada está activa.
+    markdown_items: Vec<markdown::Item>,
     /// Ruta de `theme.toml` por defecto ya resuelta (cambia con `NOTA_CONFIG_DIR`).
     default_theme_label: String,
     theme_path_placeholder: String,
@@ -334,6 +340,8 @@ impl NotaState {
             zoom_delta: 0.0,
             zoom_accum: 0.0,
             spell: SpellState::default(),
+            markdown_mode: false,
+            markdown_items: Vec::new(),
             theme_path_placeholder: format!("Ruta opcional (por defecto {default_theme_label})"),
             default_theme_label,
         };
@@ -849,6 +857,22 @@ impl NotaState {
                 }
                 Task::none()
             }
+            Message::ToggleMarkdown => {
+                if self.modal_open() || !self.is_markdown_document() {
+                    return Task::none();
+                }
+                if self.markdown_mode {
+                    self.markdown_mode = false;
+                    self.markdown_items.clear();
+                    operation::focus(editor_id())
+                } else {
+                    let text = self.content.text();
+                    self.markdown_items = markdown::parse(&text).collect();
+                    self.markdown_mode = true;
+                    self.active_menu = None;
+                    Task::none()
+                }
+            }
             Message::Noop => Task::none(),
         }
     }
@@ -857,26 +881,36 @@ impl NotaState {
     pub fn view(&self) -> Element<'_, Message> {
         let menu_bar = self.view_menu_bar();
 
-        let editor = text_editor(&self.content)
-            .id(editor_id())
-            .placeholder("Escribe aquí...")
-            .font(self.font)
-            .size(self.effective_font_size())
-            .padding(Padding::from([14, 18]))
-            .height(Length::Fill)
-            .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
-            .style(theme::editor_style(self.palette))
-            .key_binding(editor_key_binding)
-            .on_action(Message::EditorAction)
-            // Siempre con el mismo resaltador: cambiar de tipo reiniciaría el widget y perdería el foco.
-            .highlight_with::<SpellHighlighter>(
-                SpellSettings {
-                    dict: self.spell.dict.clone().filter(|_| self.spell.enabled),
-                    color: self.palette.danger,
-                    generation: self.spell.content_generation,
-                },
-                spell::to_format,
-            );
+        let editor: Element<'_, Message> = if self.markdown_mode && self.is_markdown_document() {
+            md_preview::view(
+                &self.markdown_items,
+                self.font,
+                self.palette,
+                self.effective_font_size(),
+            )
+        } else {
+            text_editor(&self.content)
+                .id(editor_id())
+                .placeholder("Escribe aquí...")
+                .font(self.font)
+                .size(self.effective_font_size())
+                .padding(Padding::from([14, 18]))
+                .height(Length::Fill)
+                .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
+                .style(theme::editor_style(self.palette))
+                .key_binding(editor_key_binding)
+                .on_action(Message::EditorAction)
+                // Siempre con el mismo resaltador: cambiar de tipo reiniciaría el widget y perdería el foco.
+                .highlight_with::<SpellHighlighter>(
+                    SpellSettings {
+                        dict: self.spell.dict.clone().filter(|_| self.spell.enabled),
+                        color: self.palette.danger,
+                        generation: self.spell.content_generation,
+                    },
+                    spell::to_format,
+                )
+                .into()
+        };
 
         let status_bar = self.view_status_bar();
 
@@ -1067,6 +1101,9 @@ impl NotaState {
             .align_y(Alignment::Center)
             .width(Length::Fill);
 
+        let show_format = self.is_markdown_document();
+        let has_status = self.spell.hint.is_some() || self.status_message.is_some();
+
         if let Some((word, suggestions)) = &self.spell.hint {
             let hint = match suggestions {
                 None => format!("«{word}» → ..."),
@@ -1080,6 +1117,55 @@ impl NotaState {
             bar_row = bar_row
                 .push(space::horizontal())
                 .push(text(status).size(12).color(self.palette.accent_opaque));
+        } else if show_format {
+            bar_row = bar_row.push(space::horizontal());
+        }
+
+        if show_format {
+            if has_status {
+                bar_row = bar_row.push(space().width(12));
+            }
+            let palette = self.palette;
+            let format_toggle = checkbox(self.markdown_mode)
+                .label("Format")
+                .size(12)
+                .text_size(12)
+                .font(self.font)
+                .spacing(5)
+                .style(move |_theme, status| {
+                    let (checked, hovered) = match status {
+                        checkbox::Status::Active { is_checked } => (is_checked, false),
+                        checkbox::Status::Hovered { is_checked } => (is_checked, true),
+                        checkbox::Status::Disabled { is_checked } => (is_checked, false),
+                    };
+                    checkbox::Style {
+                        background: if checked {
+                            iced::Background::Color(palette.accent_opaque)
+                        } else if hovered {
+                            iced::Background::Color(palette.hover_bg)
+                        } else {
+                            iced::Background::Color(iced::Color::TRANSPARENT)
+                        },
+                        icon_color: palette.bar_opaque,
+                        border: iced::Border {
+                            color: if checked {
+                                palette.accent_opaque
+                            } else {
+                                palette.border_subtle
+                            },
+                            width: 1.0,
+                            radius: 3.0.into(),
+                        },
+                        text_color: Some(if checked {
+                            palette.accent_opaque
+                        } else {
+                            palette.text_muted
+                        }),
+                    }
+                })
+                .on_toggle(|_| Message::ToggleMarkdown);
+
+            bar_row = bar_row.push(format_toggle);
         }
 
         container(bar_row)
@@ -1545,6 +1631,13 @@ impl NotaState {
         self.show_settings || self.pending_action.is_some() || self.encoding_prompt.is_some()
     }
 
+    /// El documento actual admite vista formateada solo si su extensión es Markdown.
+    fn is_markdown_document(&self) -> bool {
+        self.current_path
+            .as_deref()
+            .is_some_and(md_preview::is_markdown_path)
+    }
+
     /// Indica si `action` debe pedir confirmación antes de ejecutarse.
     ///
     /// Con un archivo con nombre, pregunta si hay cambios sin guardar. Con una nota sin
@@ -1627,6 +1720,8 @@ impl NotaState {
         self.word_count = count_words(&self.saved_text);
         self.history.clear();
         self.pending_draft_at = None;
+        self.markdown_mode = false;
+        self.markdown_items.clear();
         self.status_message = draft_error
             .or_else(|| restored.is_some().then(|| "Borrador restaurado".to_string()));
     }
@@ -1645,6 +1740,8 @@ impl NotaState {
                 self.saved_text = self.content.text();
                 self.history.clear();
                 self.pending_draft_at = None;
+                self.markdown_mode = false;
+                self.markdown_items.clear();
                 self.status_message = None;
             }
             Err(err) => {
@@ -1685,12 +1782,17 @@ impl NotaState {
 
     fn write_to_path(&mut self, path: PathBuf) -> bool {
         let was_untitled = self.current_path.is_none();
+        let is_markdown = md_preview::is_markdown_path(&path);
         let text = self.content.text();
         match files::save_file(&path, &text, self.line_ending, self.encoding) {
             Ok(final_encoding) => {
                 let changed_encoding = final_encoding != self.encoding;
                 let previous_label = self.encoding.label();
                 self.current_path = Some(path);
+                if !is_markdown {
+                    self.markdown_mode = false;
+                    self.markdown_items.clear();
+                }
                 self.encoding = final_encoding;
                 self.is_dirty = false;
                 self.saved_text = text;
@@ -1839,6 +1941,7 @@ fn map_app_or_undo_shortcut(
         Some('z') if !modifiers.shift() => Some(Message::EditUndo),
         Some('y') if !modifiers.shift() => Some(Message::EditRedo),
         Some('0') if !modifiers.shift() => Some(Message::ZoomReset),
+        Some('m') if modifiers.shift() => Some(Message::ToggleMarkdown),
         _ => None,
     }
 }
@@ -2092,6 +2195,45 @@ mod tests {
         assert_eq!(state.pending_action, Some(PendingAction::NewFile));
 
         let _ = autosave::delete_draft_at(&draft);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn markdown_format_toggle_only_for_md_and_preserves_editor_state() {
+        let dir = std::env::temp_dir().join(format!("nota_md_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("crear dir temporal");
+
+        let md = dir.join("nota.md");
+        std::fs::write(&md, "# Título\n\nTexto **fuerte**").expect("escribir md");
+        let (mut state, _) = NotaState::boot(Config::default(), None, Some(md));
+        assert!(!state.markdown_mode, "arranca en modo editor");
+        assert!(state.is_markdown_document());
+
+        let before = state.content.text();
+        let _ = state.update(Message::EditorAction(text_editor::Action::Move(
+            text_editor::Motion::DocumentEnd,
+        )));
+        let cursor = state.content.cursor();
+
+        let _ = state.update(Message::ToggleMarkdown);
+        assert!(state.markdown_mode);
+        assert!(!state.markdown_items.is_empty());
+        assert_eq!(state.content.text(), before);
+
+        let _ = state.update(Message::ToggleMarkdown);
+        assert!(!state.markdown_mode);
+        assert!(state.markdown_items.is_empty());
+        assert_eq!(state.content.text(), before);
+        assert_eq!(state.content.cursor(), cursor);
+
+        let txt = dir.join("nota.txt");
+        std::fs::write(&txt, "solo texto").expect("escribir txt");
+        let (mut state, _) = NotaState::boot(Config::default(), None, Some(txt));
+        assert!(!state.is_markdown_document());
+        let _ = state.update(Message::ToggleMarkdown);
+        assert!(!state.markdown_mode, "en .txt el interruptor no hace nada");
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 

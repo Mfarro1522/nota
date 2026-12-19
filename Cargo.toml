@@ -7,7 +7,7 @@ description = "Bloc de notas minimalista, privado y translúcido para Wayland/Li
 [dependencies]
 iced = { version = "0.14.0", default-features = false, features = [
     "wgpu", "tiny-skia", "crisp", "thread-pool",
-    "linux-theme-detection", "x11", "wayland", "tokio", "advanced",
+    "linux-theme-detection", "x11", "wayland", "tokio", "advanced", "markdown",
 ] }
 rfd = "0.17"
 encoding_rs = "0.8"
