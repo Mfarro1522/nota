@@ -49,6 +49,19 @@ scripts/install.sh          # compila, empaqueta e instala para tu usuario (sin 
 
 `install.sh` deja el AppImage en `~/AppImages/nota.AppImage` (la carpeta de Gear Lever), el lanzador en `~/.local/share/applications/nota.desktop`, el icono en `~/.local/share/icons/hicolor/scalable/apps/nota.svg` el enlace `~/.local/bin/nota` para abrir archivos desde la terminal y el comando `nota-sync-theme`; si Noctalia está configurado, también registra la plantilla de tema. Con `--no-build` instala el último AppImage construido. La primera vez descarga `appimagetool` en `target/tools/`.
 
+### Releases y actualizaciones con Gear Lever
+
+Descarga el AppImage desde la página de [Releases](https://github.com/Mfarro1522/nota/releases/latest) y ábrelo con Gear Lever para instalarlo y mantenerlo actualizado. El AppImage lleva embebida la información de actualización del repositorio, así que Gear Lever lo detecta como actualizable automáticamente; si no lo hace, añade como URL de actualización la del repositorio de GitHub (`Mfarro1522/nota`) con el patrón `nota-x86_64.AppImage`, o vuelve a abrirlo desde Gear Lever.
+
+Para publicar una versión nueva:
+
+```bash
+scripts/release.sh X.Y.Z   # actualiza Cargo.toml y Cargo.lock, hace commit y crea el tag vX.Y.Z
+git push origin HEAD vX.Y.Z # sube el commit y el tag; el CI compila y publica la release
+```
+
+El script no hace push: exige el árbol limpio y que el tag no exista, y al terminar indica el comando exacto para subir. El workflow de GitHub Actions compila el AppImage con la información de actualización y publica `nota-x86_64.AppImage` y `nota-x86_64.AppImage.zsync` junto al tag.
+
 ## Configuración
 
 Se crea automáticamente al iniciar si no existe en `~/.config/nota/config.toml` (o `$XDG_CONFIG_HOME/nota/config.toml`):
