@@ -13,6 +13,7 @@ Bloc de notas minimalista, privado y translúcido escrito en Rust (`iced 0.14.0`
 - Si un archivo Windows-1252 recibe caracteres que no existen en esa codificación (p. ej. `🦀` o `→`), pregunta antes de guardarlo en UTF-8.
 - Autoguardado con *debounce* de notas sin título en `~/.local/share/nota/borrador.txt` (se restaura al abrir sin argumentos y se borra al guardar esa nota con nombre).
 - Apertura directa por CLI: `nota archivo.md`.
+- Filtros para abrir y guardar TXT, LOG, Markdown, JSON/JSONC, HTML, CSS/SCSS, JavaScript/JSX, TypeScript/TSX, Python, Rust, Go, C/C++, Java, shell y Fish, YAML, TOML, XML/SVG, INI/CONF/CFG, CSV/TSV, SQL, Lua, `Dockerfile`, `Makefile`, `.env` y `.gitignore`. Los formatos con gramática se resaltan con la paleta del tema hasta 2 MiB y 20 000 líneas. El escritorio usa los tipos MIME registrados por nota.
 - Vista formateada de archivos Markdown (`.md` / `.markdown`) con el interruptor **Format** en la barra de estado; alterna entre el editor y el texto renderizado sin perder cursor ni deshacer (`Ctrl+Shift+M`).
 - Corrector ortográfico opcional con `F7`: marca en rojo las palabras que no reconoce y, al poner el cursor sobre una, muestra hasta tres sugerencias en la barra de estado. Está apagado al abrir y no se guarda. Usa un diccionario Hunspell de español del sistema (`sudo pacman -S hunspell-es_any`, o la variante de tu país como `hunspell-es_pe`); si tu idioma es `es_XX`, prefiere esa variante.
 

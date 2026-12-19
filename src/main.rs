@@ -6,6 +6,7 @@ mod config;
 mod files;
 mod markdown;
 mod spell;
+mod syntax;
 mod theme;
 
 use app::NotaState;

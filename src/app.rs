@@ -6,7 +6,8 @@ use crate::config::{
 };
 use crate::files::{self, DetectedEncoding, LineEnding};
 use crate::markdown as md_preview;
-use crate::spell::{self, SpellDict, SpellHighlighter, SpellSettings};
+use crate::spell::{self, SpellDict, SpellSettings};
+use crate::syntax::{self, EditorHighlighter};
 use crate::theme::{self, Palette};
 use iced::keyboard;
 use iced::widget::{
@@ -28,6 +29,30 @@ const ZOOM_PIXELS_PER_STEP: f32 = 40.0;
 
 fn editor_id() -> iced::widget::Id {
     iced::widget::Id::new("nota_editor")
+}
+
+fn file_dialog(title: &str, directory: Option<PathBuf>) -> rfd::AsyncFileDialog {
+    let mut dialog = rfd::AsyncFileDialog::new()
+        .set_title(title)
+        .add_filter("Todos los archivos", &["*"]);
+    for (label, formats) in syntax::EXTENSION_GROUPS {
+        // Los filtros del portal usan globs sensibles a mayúsculas.
+        let patterns: Vec<String> = formats
+            .iter()
+            .flat_map(|(extensions, _)| *extensions)
+            .map(|extension| {
+                extension
+                    .chars()
+                    .map(|letter| format!("[{letter}{}]", letter.to_ascii_uppercase()))
+                    .collect()
+            })
+            .collect();
+        dialog = dialog.add_filter(*label, &patterns);
+    }
+    if let Some(directory) = directory {
+        dialog = dialog.set_directory(directory);
+    }
+    dialog
 }
 
 /// Menú desplegable actualmente abierto en la barra superior.
@@ -217,6 +242,7 @@ pub struct NotaState {
     saved_text: String,
     status_message: Option<String>,
     line_count: usize,
+    buffer_bytes: usize,
     word_count: usize,
     history: UndoStack,
     active_menu: Option<ActiveMenu>,
@@ -310,6 +336,7 @@ impl NotaState {
         let line_count = content.line_count();
         let word_count = count_words(&initial_text);
         let saved_text = content.text();
+        let buffer_bytes = saved_text.len();
         let default_theme_label = config::default_external_theme_label();
 
         let state = Self {
@@ -324,6 +351,7 @@ impl NotaState {
             saved_text,
             status_message,
             line_count,
+            buffer_bytes,
             word_count,
             history: UndoStack::default(),
             active_menu: None,
@@ -889,6 +917,11 @@ impl NotaState {
                 self.effective_font_size(),
             )
         } else {
+            let language = self
+                .current_path
+                .as_deref()
+                .filter(|_| syntax::within_limits(self.buffer_bytes, self.line_count))
+                .and_then(syntax::language_for_path);
             text_editor(&self.content)
                 .id(editor_id())
                 .placeholder("Escribe aquí...")
@@ -901,12 +934,16 @@ impl NotaState {
                 .key_binding(editor_key_binding)
                 .on_action(Message::EditorAction)
                 // Siempre con el mismo resaltador: cambiar de tipo reiniciaría el widget y perdería el foco.
-                .highlight_with::<SpellHighlighter>(
-                    SpellSettings {
-                        dict: self.spell.dict.clone().filter(|_| self.spell.enabled),
-                        color: self.palette.danger,
-                        generation: self.spell.content_generation,
-                    },
+                .highlight_with::<EditorHighlighter>(
+                    syntax::Settings::new(
+                        language,
+                        self.palette,
+                        SpellSettings {
+                            dict: self.spell.dict.clone().filter(|_| self.spell.enabled),
+                            color: self.palette.danger,
+                            generation: self.spell.content_generation,
+                        },
+                    ),
                     spell::to_format,
                 )
                 .into()
@@ -1654,6 +1691,7 @@ impl NotaState {
     fn on_buffer_mutated(&mut self, text: &str) {
         self.is_dirty = text != self.saved_text;
         self.line_count = self.content.line_count();
+        self.buffer_bytes = text.len();
         self.word_count = count_words(text);
         self.status_message = None;
         if self.current_path.is_none() {
@@ -1717,6 +1755,7 @@ impl NotaState {
         self.is_dirty = false;
         self.saved_text = self.content.text();
         self.line_count = self.content.line_count();
+        self.buffer_bytes = self.saved_text.len();
         self.word_count = count_words(&self.saved_text);
         self.history.clear();
         self.pending_draft_at = None;
@@ -1738,6 +1777,7 @@ impl NotaState {
                 self.line_ending = loaded.line_ending;
                 self.is_dirty = false;
                 self.saved_text = self.content.text();
+                self.buffer_bytes = self.saved_text.len();
                 self.history.clear();
                 self.pending_draft_at = None;
                 self.markdown_mode = false;
@@ -1821,14 +1861,10 @@ impl NotaState {
         let start_dir = self.initial_dialog_dir();
         Task::perform(
             async move {
-                let mut dialog = rfd::AsyncFileDialog::new()
-                    .set_title("Abrir nota")
-                    .add_filter("Texto y Markdown", &["txt", "md", "markdown", "log", "toml"])
-                    .add_filter("Todos los archivos", &["*"]);
-                if let Some(dir) = start_dir {
-                    dialog = dialog.set_directory(dir);
-                }
-                dialog.pick_file().await.map(|handle| handle.path().to_path_buf())
+                file_dialog("Abrir nota", start_dir)
+                    .pick_file()
+                    .await
+                    .map(|handle| handle.path().to_path_buf())
             },
             Message::FilePickedToOpen,
         )
@@ -1846,16 +1882,11 @@ impl NotaState {
 
         Task::perform(
             async move {
-                let mut dialog = rfd::AsyncFileDialog::new()
-                    .set_title("Guardar nota")
+                file_dialog("Guardar nota", start_dir)
                     .set_file_name(&default_name)
-                    .add_filter("Markdown", &["md", "markdown"])
-                    .add_filter("Texto plano", &["txt"])
-                    .add_filter("Todos los archivos", &["*"]);
-                if let Some(dir) = start_dir {
-                    dialog = dialog.set_directory(dir);
-                }
-                dialog.save_file().await.map(|handle| handle.path().to_path_buf())
+                    .save_file()
+                    .await
+                    .map(|handle| handle.path().to_path_buf())
             },
             Message::FilePickedToSave,
         )
