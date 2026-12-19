@@ -45,8 +45,29 @@ APPRUN
 chmod 755 "$APPDIR/AppRun"
 
 VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+APPIMAGE="$OUT/nota-x86_64.AppImage"
+ZSYNC_IN_CWD="$ROOT/$(basename "$APPIMAGE").zsync"
 # --appimage-extract-and-run evita depender de FUSE para ejecutar la propia herramienta.
-ARCH=x86_64 VERSION="$VERSION" "$TOOL" --appimage-extract-and-run --no-appstream \
-    "$APPDIR" "$OUT/nota-x86_64.AppImage"
+APPIMAGETOOL_ARGS=(--appimage-extract-and-run --no-appstream)
+if [[ -n "${UPDATE_INFORMATION:-}" ]]; then
+    # Borra un .zsync antiguo para no confundirlo con el de esta compilación.
+    rm -f "$APPIMAGE.zsync" "$ZSYNC_IN_CWD"
+    APPIMAGETOOL_ARGS+=(-u "$UPDATE_INFORMATION")
+fi
 
-ls -lh "$OUT/nota-x86_64.AppImage"
+ARCH=x86_64 VERSION="$VERSION" "$TOOL" "${APPIMAGETOOL_ARGS[@]}" \
+    "$APPDIR" "$APPIMAGE"
+
+if [[ -n "${UPDATE_INFORMATION:-}" ]]; then
+    # appimagetool genera el .zsync en el directorio actual, no junto al AppImage.
+    if [[ ! -f "$APPIMAGE.zsync" && -f "$ZSYNC_IN_CWD" ]]; then
+        mv "$ZSYNC_IN_CWD" "$APPIMAGE.zsync"
+    fi
+    if [[ ! -f "$APPIMAGE.zsync" ]]; then
+        echo "Error: appimagetool no generó $APPIMAGE.zsync con UPDATE_INFORMATION='$UPDATE_INFORMATION'." >&2
+        exit 1
+    fi
+    ls -lh "$APPIMAGE" "$APPIMAGE.zsync"
+else
+    ls -lh "$APPIMAGE"
+fi
