@@ -31,9 +31,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y \
             librsvg2-bin \
-            pkg-config \
-            libxkbcommon-dev \
-            libwayland-dev
+            pkg-config
 
       - name: Comprobar versión del tag
         env:
@@ -85,6 +83,8 @@ jobs:
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
           generate_release_notes: true
+          # Un tag con guion (v1.0.0-rc1) es prerelease y Gear Lever no lo toma como latest.
+          prerelease: ${{ contains(github.ref_name, '-') }}
           files: |
             target/appimage/nota-x86_64.AppImage
             target/appimage/nota-x86_64.AppImage.zsync

@@ -10,7 +10,7 @@ TOOL="$ROOT/target/tools/appimagetool-x86_64.AppImage"
 TOOL_URL="https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage"
 
 cd "$ROOT"
-cargo build --release
+cargo build --release --locked
 
 if [[ ! -x "$TOOL" ]]; then
     echo "Descargando appimagetool..."
@@ -49,9 +49,9 @@ APPIMAGE="$OUT/nota-x86_64.AppImage"
 ZSYNC_IN_CWD="$ROOT/$(basename "$APPIMAGE").zsync"
 # --appimage-extract-and-run evita depender de FUSE para ejecutar la propia herramienta.
 APPIMAGETOOL_ARGS=(--appimage-extract-and-run --no-appstream)
+# Borra un .zsync antiguo para no confundirlo con el de esta compilación.
+rm -f "$APPIMAGE.zsync" "$ZSYNC_IN_CWD"
 if [[ -n "${UPDATE_INFORMATION:-}" ]]; then
-    # Borra un .zsync antiguo para no confundirlo con el de esta compilación.
-    rm -f "$APPIMAGE.zsync" "$ZSYNC_IN_CWD"
     APPIMAGETOOL_ARGS+=(-u "$UPDATE_INFORMATION")
 fi
 
