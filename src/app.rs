@@ -173,6 +173,7 @@ pub enum Message {
     SettingsColorChanged(ColorField, String),
     SettingsToggleExternalTheme,
     SettingsExternalPathChanged(String),
+    SettingsToggleAutoFormatMarkdown,
     SettingsNoctaliaConnect,
     SettingsNoctaliaConnected(Result<(), String>),
     SettingsReset,
@@ -270,7 +271,7 @@ pub struct NotaState {
     /// Desplazamiento acumulado que todavía no llega a un paso de zoom (ruedas de alta resolución y touchpads).
     zoom_accum: f32,
     spell: SpellState,
-    /// Vista formateada activada con el interruptor «Format» (solo para documentos Markdown).
+    /// Vista formateada activa (solo para documentos Markdown).
     markdown_mode: bool,
     /// Markdown ya parseado mientras la vista formateada está activa.
     markdown_items: Vec<markdown::Item>,
@@ -305,6 +306,7 @@ impl NotaState {
         let mut encoding = DetectedEncoding::Utf8;
         let mut line_ending = LineEnding::Lf;
         let mut status_message = config_warning.or(ext_warn);
+        let mut format_on_open = false;
 
         if let Some(path) = cli_path {
             if path.exists() {
@@ -313,6 +315,8 @@ impl NotaState {
                         initial_text = loaded.content;
                         encoding = loaded.encoding;
                         line_ending = loaded.line_ending;
+                        format_on_open =
+                            config.auto_format_markdown && md_preview::is_markdown_path(&path);
                         current_path = Some(path);
                     }
                     Err(err) => {
@@ -356,7 +360,7 @@ impl NotaState {
             .as_deref()
             .map_or(noctalia::Status::NoNoctalia, noctalia::detect);
 
-        let state = Self {
+        let mut state = Self {
             config,
             palette,
             font,
@@ -394,10 +398,11 @@ impl NotaState {
             theme_path_placeholder: format!("Ruta opcional (por defecto {default_theme_label})"),
             default_theme_label,
         };
+        state.set_markdown_mode(format_on_open);
 
         let init_task = Task::batch([
             window::oldest().map(Message::WindowIdResolved),
-            operation::focus(editor_id()),
+            state.focus_editor(),
         ]);
 
         (state, init_task)
@@ -502,7 +507,7 @@ impl NotaState {
             }
             Message::CloseMenu => {
                 self.active_menu = None;
-                operation::focus(editor_id())
+                self.focus_editor()
             }
             Message::MenuNew => {
                 self.active_menu = None;
@@ -511,7 +516,7 @@ impl NotaState {
                     Task::none()
                 } else {
                     self.reset_to_untitled();
-                    operation::focus(editor_id())
+                    self.focus_editor()
                 }
             }
             Message::MenuOpen => {
@@ -601,6 +606,10 @@ impl NotaState {
                 }
                 Task::none()
             }
+            Message::SettingsToggleAutoFormatMarkdown => {
+                self.config.auto_format_markdown = !self.config.auto_format_markdown;
+                Task::none()
+            }
             Message::SettingsNoctaliaConnect => {
                 if self.noctalia_connecting {
                     return Task::none();
@@ -667,7 +676,7 @@ impl NotaState {
                 }
                 self.show_settings = false;
                 self.settings_backup = None;
-                operation::focus(editor_id())
+                self.focus_editor()
             }
             Message::SettingsCancel => {
                 if let Some(backup) = self.settings_backup.take() {
@@ -679,7 +688,7 @@ impl NotaState {
                     self.refresh_appearance();
                 }
                 self.show_settings = false;
-                operation::focus(editor_id())
+                self.focus_editor()
             }
             Message::ThemeWatchTick => {
                 if self.config.follow_external_theme {
@@ -712,13 +721,13 @@ impl NotaState {
                 if let Some(path) = maybe_path {
                     self.load_path(path);
                 }
-                operation::focus(editor_id())
+                self.focus_editor()
             }
             Message::FilePickedToSave(maybe_path) => {
                 let continuation = self.after_save.take();
                 match maybe_path {
                     Some(path) => self.save_to(path, continuation),
-                    None => operation::focus(editor_id()),
+                    None => self.focus_editor(),
                 }
             }
             Message::EditUndo => {
@@ -730,7 +739,7 @@ impl NotaState {
                 if let Some(prev) = self.history.undo(current) {
                     self.apply_history_snapshot(prev);
                 }
-                operation::focus(editor_id())
+                self.focus_editor()
             }
             Message::EditRedo => {
                 self.active_menu = None;
@@ -741,7 +750,7 @@ impl NotaState {
                 if let Some(next) = self.history.redo(current) {
                     self.apply_history_snapshot(next);
                 }
-                operation::focus(editor_id())
+                self.focus_editor()
             }
             Message::EditCopy => {
                 self.active_menu = None;
@@ -750,7 +759,7 @@ impl NotaState {
                 } else {
                     Task::none()
                 };
-                Task::batch([task, operation::focus(editor_id())])
+                Task::batch([task, self.focus_editor()])
             }
             Message::EditCut => {
                 self.active_menu = None;
@@ -766,9 +775,9 @@ impl NotaState {
                         self.history.record_edit(before, false, Instant::now());
                         self.on_buffer_mutated(&after_text);
                     }
-                    Task::batch([clipboard::write(selected), operation::focus(editor_id())])
+                    Task::batch([clipboard::write(selected), self.focus_editor()])
                 } else {
-                    operation::focus(editor_id())
+                    self.focus_editor()
                 }
             }
             Message::EditPaste => {
@@ -792,12 +801,12 @@ impl NotaState {
                         self.on_buffer_mutated(&after_text);
                     }
                 }
-                operation::focus(editor_id())
+                self.focus_editor()
             }
             Message::EditSelectAll => {
                 self.active_menu = None;
                 self.content.perform(text_editor::Action::SelectAll);
-                operation::focus(editor_id())
+                self.focus_editor()
             }
             Message::WindowEvent(event) => {
                 if let Event::Keyboard(keyboard::Event::KeyPressed {
@@ -849,7 +858,7 @@ impl NotaState {
             }
             Message::ConfirmCancel => {
                 self.pending_action = None;
-                operation::focus(editor_id())
+                self.focus_editor()
             }
             Message::EncodingConfirmUtf8 => {
                 let Some(prompt) = self.encoding_prompt.take() else {
@@ -860,7 +869,7 @@ impl NotaState {
             Message::EncodingCancel => {
                 self.encoding_prompt = None;
                 self.status_message = Some("Guardado cancelado".to_string());
-                operation::focus(editor_id())
+                self.focus_editor()
             }
             Message::EscapePressed => {
                 if self.encoding_prompt.is_some() {
@@ -868,14 +877,14 @@ impl NotaState {
                 }
                 if self.pending_action.is_some() {
                     self.pending_action = None;
-                    return operation::focus(editor_id());
+                    return self.focus_editor();
                 }
                 if self.show_settings {
                     return self.update(Message::SettingsCancel);
                 }
                 if self.active_menu.is_some() {
                     self.active_menu = None;
-                    return operation::focus(editor_id());
+                    return self.focus_editor();
                 }
                 Task::none()
             }
@@ -956,17 +965,11 @@ impl NotaState {
                 if self.modal_open() || !self.is_markdown_document() {
                     return Task::none();
                 }
+                self.set_markdown_mode(!self.markdown_mode);
                 if self.markdown_mode {
-                    self.markdown_mode = false;
-                    self.markdown_items.clear();
-                    operation::focus(editor_id())
-                } else {
-                    let text = self.content.text();
-                    self.markdown_items = markdown::parse(&text).collect();
-                    self.markdown_mode = true;
                     self.active_menu = None;
-                    Task::none()
                 }
+                self.focus_editor()
             }
             Message::Noop => Task::none(),
         }
@@ -1514,8 +1517,28 @@ impl NotaState {
                 .style(theme::text_input_style(self.palette)),
         );
 
+        let auto_format = self.config.auto_format_markdown;
+        let auto_format_label = if auto_format {
+            "Activado"
+        } else {
+            "Desactivado"
+        };
+        let markdown_row = row![
+            text("Formatear Markdown automáticamente")
+                .size(12)
+                .color(self.palette.text_muted),
+            space::horizontal(),
+            button(text(auto_format_label).size(12))
+                .padding(Padding::from([4, 10]))
+                .style(theme::chip_button_style(self.palette, auto_format))
+                .on_press(Message::SettingsToggleAutoFormatMarkdown),
+        ]
+        .align_y(Alignment::Center);
+
         let body = scrollable(
             column![
+                markdown_row,
+                rule::horizontal(1),
                 ext_section,
                 rule::horizontal(1),
                 text("Tema").size(12).color(self.palette.text_muted),
@@ -1774,6 +1797,23 @@ impl NotaState {
             .is_some_and(md_preview::is_markdown_path)
     }
 
+    fn set_markdown_mode(&mut self, enabled: bool) {
+        self.markdown_mode = enabled;
+        if enabled {
+            self.markdown_items = markdown::parse(&self.content.text()).collect();
+        } else {
+            self.markdown_items.clear();
+        }
+    }
+
+    fn focus_editor(&self) -> Task<Message> {
+        if self.markdown_mode {
+            Task::none()
+        } else {
+            operation::focus(editor_id())
+        }
+    }
+
     /// Indica si `action` debe pedir confirmación antes de ejecutarse.
     ///
     /// Con un archivo con nombre, pregunta si hay cambios sin guardar. Con una nota sin
@@ -1858,8 +1898,7 @@ impl NotaState {
         self.word_count = count_words(&self.saved_text);
         self.history.clear();
         self.pending_draft_at = None;
-        self.markdown_mode = false;
-        self.markdown_items.clear();
+        self.set_markdown_mode(false);
         self.status_message = draft_error
             .or_else(|| restored.is_some().then(|| "Borrador restaurado".to_string()));
     }
@@ -1879,8 +1918,9 @@ impl NotaState {
                 self.buffer_bytes = self.saved_text.len();
                 self.history.clear();
                 self.pending_draft_at = None;
-                self.markdown_mode = false;
-                self.markdown_items.clear();
+                self.set_markdown_mode(
+                    self.config.auto_format_markdown && self.is_markdown_document(),
+                );
                 self.status_message = None;
             }
             Err(err) => {
@@ -1916,7 +1956,7 @@ impl NotaState {
                 return self.execute_pending_action(action);
             }
         }
-        operation::focus(editor_id())
+        self.focus_editor()
     }
 
     fn write_to_path(&mut self, path: PathBuf) -> bool {
@@ -1929,8 +1969,7 @@ impl NotaState {
                 let previous_label = self.encoding.label();
                 self.current_path = Some(path);
                 if !is_markdown {
-                    self.markdown_mode = false;
-                    self.markdown_items.clear();
+                    self.set_markdown_mode(false);
                 }
                 self.encoding = final_encoding;
                 self.is_dirty = false;
@@ -2005,7 +2044,7 @@ impl NotaState {
             PendingAction::ExitApp => self.close_main_window(),
             PendingAction::NewFile => {
                 self.reset_to_untitled();
-                operation::focus(editor_id())
+                self.focus_editor()
             }
             PendingAction::OpenFile => self.pick_file_to_open(),
         }
@@ -2306,6 +2345,10 @@ mod tests {
         let draft = autosave::draft_path().expect("ruta de borrador");
         autosave::save_draft_to(&draft, "borrador de otra nota").expect("escribir borrador");
 
+        let (restored, _) = NotaState::boot(Config::default(), None, None);
+        assert_eq!(restored.content.text(), "borrador de otra nota");
+        assert!(!restored.markdown_mode);
+
         let dir = std::env::temp_dir().join(format!("nota_new_named_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("crear dir temporal");
@@ -2313,11 +2356,14 @@ mod tests {
         std::fs::write(&named, "contenido").expect("escribir archivo");
 
         let (mut state, _) = NotaState::boot(Config::default(), None, Some(named));
+        assert!(state.markdown_mode);
         let _ = state.update(Message::MenuNew);
 
         assert_eq!(state.current_path, None);
         assert_eq!(state.content.text(), "borrador de otra nota");
         assert!(!state.is_dirty);
+        assert!(!state.markdown_mode);
+        assert!(state.markdown_items.is_empty());
         assert!(draft.exists(), "el borrador no debe borrarse");
 
         // Ctrl+N ahora sí pregunta, porque la nota sin título tiene texto.
@@ -2329,18 +2375,27 @@ mod tests {
     }
 
     #[test]
-    fn markdown_format_toggle_only_for_md_and_preserves_editor_state() {
+    fn markdown_opens_formatted_and_toggle_preserves_editor_state() {
         let dir = std::env::temp_dir().join(format!("nota_md_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("crear dir temporal");
 
+        let source = "# Título\n\nTexto **fuerte**";
         let md = dir.join("nota.md");
-        std::fs::write(&md, "# Título\n\nTexto **fuerte**").expect("escribir md");
-        let (mut state, _) = NotaState::boot(Config::default(), None, Some(md));
-        assert!(!state.markdown_mode, "arranca en modo editor");
+        std::fs::write(&md, source).expect("escribir md");
+        let (mut state, init_task) = NotaState::boot(Config::default(), None, Some(md));
         assert!(state.is_markdown_document());
+        assert!(state.markdown_mode);
+        assert!(!state.markdown_items.is_empty());
+        assert_eq!(init_task.units(), 1, "solo se solicita la ventana inicial");
 
-        let before = state.content.text();
+        let initial_cursor = state.content.cursor();
+        assert_eq!(state.update(Message::ToggleMarkdown).units(), 1);
+        assert!(!state.markdown_mode);
+        assert!(state.markdown_items.is_empty());
+        assert_eq!(state.content.text(), source);
+        assert_eq!(state.content.cursor(), initial_cursor);
+
         let _ = state.update(Message::EditorAction(text_editor::Action::Move(
             text_editor::Motion::DocumentEnd,
         )));
@@ -2349,20 +2404,73 @@ mod tests {
         let _ = state.update(Message::ToggleMarkdown);
         assert!(state.markdown_mode);
         assert!(!state.markdown_items.is_empty());
-        assert_eq!(state.content.text(), before);
+        assert_eq!(state.content.text(), source);
 
         let _ = state.update(Message::ToggleMarkdown);
         assert!(!state.markdown_mode);
         assert!(state.markdown_items.is_empty());
-        assert_eq!(state.content.text(), before);
+        assert_eq!(state.content.text(), source);
         assert_eq!(state.content.cursor(), cursor);
 
+        let markdown = dir.join("segunda.markdown");
+        std::fs::write(&markdown, source).expect("escribir markdown");
+        let open_task = state.update(Message::FilePickedToOpen(Some(markdown)));
+        assert_eq!(open_task.units(), 0);
+        assert!(state.markdown_mode);
+        assert!(!state.markdown_items.is_empty());
+
         let txt = dir.join("nota.txt");
-        std::fs::write(&txt, "solo texto").expect("escribir txt");
-        let (mut state, _) = NotaState::boot(Config::default(), None, Some(txt));
+        std::fs::write(&txt, source).expect("escribir txt");
+        let _ = state.update(Message::FilePickedToOpen(Some(txt.clone())));
+        assert!(!state.markdown_mode);
+        assert!(state.markdown_items.is_empty());
+        let (txt_state, _) = NotaState::boot(Config::default(), None, Some(txt));
+        assert!(!txt_state.markdown_mode);
         assert!(!state.is_markdown_document());
         let _ = state.update(Message::ToggleMarkdown);
         assert!(!state.markdown_mode, "en .txt el interruptor no hace nada");
+
+        let _ = state.update(Message::FilePickedToSave(Some(dir.join("guardada.md"))));
+        assert!(state.is_markdown_document());
+        assert!(!state.markdown_mode);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn markdown_opens_in_editor_when_auto_format_is_disabled() {
+        let dir = std::env::temp_dir().join(format!("nota_md_disabled_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("crear dir temporal");
+        let path = dir.join("nota.md");
+        std::fs::write(&path, "# Título").expect("escribir md");
+
+        let config = Config {
+            auto_format_markdown: false,
+            ..Config::default()
+        };
+        let (mut state, _) = NotaState::boot(config, None, Some(path.clone()));
+        assert!(!state.markdown_mode);
+        assert!(state.markdown_items.is_empty());
+
+        let _ = state.update(Message::ToggleMarkdown);
+        assert!(state.markdown_mode);
+        let open_task = state.update(Message::FilePickedToOpen(Some(path)));
+        assert_eq!(open_task.units(), 1);
+        assert!(!state.markdown_mode);
+        assert!(state.markdown_items.is_empty());
+
+        let _ = state.update(Message::MenuSettings);
+        let _ = state.update(Message::SettingsToggleAutoFormatMarkdown);
+        assert!(state.config.auto_format_markdown);
+        assert!(!state.markdown_mode);
+        let _ = state.update(Message::SettingsCancel);
+        assert!(!state.config.auto_format_markdown);
+
+        let _ = state.update(Message::MenuSettings);
+        let _ = state.update(Message::SettingsReset);
+        assert!(state.config.auto_format_markdown);
+        assert!(!state.markdown_mode);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

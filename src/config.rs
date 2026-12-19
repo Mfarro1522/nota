@@ -105,6 +105,7 @@ pub struct Config {
     pub font_size: f32,
     pub follow_external_theme: bool,
     pub external_theme_path: String,
+    pub auto_format_markdown: bool,
     pub colors: ThemeColors,
 }
 
@@ -116,6 +117,7 @@ impl Default for Config {
             font_size: 16.0,
             follow_external_theme: true,
             external_theme_path: String::new(),
+            auto_format_markdown: true,
             colors: ThemeColors::default(),
         }
     }
@@ -552,6 +554,7 @@ opacity = 0.9
         assert!((cfg.opacity - 0.9).abs() < f32::EPSILON);
         assert_eq!(cfg.font, "monospace");
         assert!((cfg.font_size - 16.0).abs() < f32::EPSILON);
+        assert!(cfg.auto_format_markdown);
         assert_eq!(cfg.colors, ThemeColors::default());
     }
 
@@ -599,6 +602,7 @@ font = "   "
             opacity: 0.75,
             font: "Fira Code".to_string(),
             font_size: 18.0,
+            auto_format_markdown: false,
             colors: THEME_PRESETS[1].to_colors(),
             ..Config::default()
         };
