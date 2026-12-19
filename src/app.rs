@@ -6,6 +6,7 @@ use crate::config::{
 };
 use crate::files::{self, DetectedEncoding, LineEnding};
 use crate::markdown as md_preview;
+use crate::noctalia;
 use crate::spell::{self, SpellDict, SpellSettings};
 use crate::syntax::{self, EditorHighlighter};
 use crate::theme::{self, Palette};
@@ -172,6 +173,8 @@ pub enum Message {
     SettingsColorChanged(ColorField, String),
     SettingsToggleExternalTheme,
     SettingsExternalPathChanged(String),
+    SettingsNoctaliaConnect,
+    SettingsNoctaliaConnected(Result<(), String>),
     SettingsReset,
     SettingsSave,
     SettingsCancel,
@@ -254,6 +257,11 @@ pub struct NotaState {
     settings_backup: Option<Config>,
     external_theme: Option<ExternalTheme>,
     external_theme_sig: Option<FileSignature>,
+    /// Directorio de configuración de Noctalia donde registrar la plantilla (`None` con `NOTA_CONFIG_DIR`).
+    noctalia_home: Option<PathBuf>,
+    noctalia_status: noctalia::Status,
+    noctalia_connecting: bool,
+    noctalia_feedback: Option<Result<(), String>>,
     pending_draft_at: Option<Instant>,
     window_id: Option<window::Id>,
     modifiers: keyboard::Modifiers,
@@ -338,6 +346,15 @@ impl NotaState {
         let saved_text = content.text();
         let buffer_bytes = saved_text.len();
         let default_theme_label = config::default_external_theme_label();
+        // Con NOTA_CONFIG_DIR la instancia es aislada: no se ofrece tocar la config real de Noctalia.
+        let noctalia_home = if config::override_dir().is_some() {
+            None
+        } else {
+            noctalia::config_home()
+        };
+        let noctalia_status = noctalia_home
+            .as_deref()
+            .map_or(noctalia::Status::NoNoctalia, noctalia::detect);
 
         let state = Self {
             config,
@@ -362,6 +379,10 @@ impl NotaState {
             settings_backup: None,
             external_theme,
             external_theme_sig,
+            noctalia_home,
+            noctalia_status,
+            noctalia_connecting: false,
+            noctalia_feedback: None,
             pending_draft_at: None,
             window_id: None,
             modifiers: keyboard::Modifiers::default(),
@@ -520,6 +541,10 @@ impl NotaState {
                 if !self.show_settings {
                     self.settings_backup = Some(self.config.clone());
                     self.show_settings = true;
+                    self.noctalia_feedback = None;
+                    if let Some(home) = &self.noctalia_home {
+                        self.noctalia_status = noctalia::detect(home);
+                    }
                 }
                 Task::none()
             }
@@ -573,6 +598,48 @@ impl NotaState {
                     self.poll_external_theme_now();
                 } else {
                     self.refresh_appearance();
+                }
+                Task::none()
+            }
+            Message::SettingsNoctaliaConnect => {
+                if self.noctalia_connecting {
+                    return Task::none();
+                }
+                let Some(home) = self.noctalia_home.clone() else {
+                    return Task::none();
+                };
+                self.noctalia_connecting = true;
+                self.noctalia_feedback = None;
+                // El registro y la aplicación de la paleta corren fuera del hilo de la UI.
+                Task::perform(
+                    async move {
+                        match noctalia::register(&home) {
+                            Ok(_) => match noctalia::apply_templates() {
+                                Ok(()) => Ok(()),
+                                Err(err) => Err(format!("Registrado, pero no se aplicó la paleta: {err}")),
+                            },
+                            Err(err) => Err(err),
+                        }
+                    },
+                    Message::SettingsNoctaliaConnected,
+                )
+            }
+            Message::SettingsNoctaliaConnected(result) => {
+                self.noctalia_connecting = false;
+                if let Some(home) = &self.noctalia_home {
+                    self.noctalia_status = noctalia::detect(home);
+                }
+                match result {
+                    Ok(()) => {
+                        self.noctalia_feedback = Some(Ok(()));
+                        if self.config.follow_external_theme {
+                            self.external_theme_sig = None;
+                            self.poll_external_theme_now();
+                        }
+                    }
+                    Err(err) => {
+                        self.noctalia_feedback = Some(Err(err));
+                    }
                 }
                 Task::none()
             }
@@ -1386,17 +1453,25 @@ impl NotaState {
         .spacing(8);
 
         let ext_active = self.config.follow_external_theme;
-        let ext_status = if !ext_active {
-            "Desactivado (usando tema de la app)".to_string()
-        } else if self.external_theme.is_some() {
-            "Activo (aplicando theme.toml en vivo)".to_string()
-        } else if self.config.external_theme_path.trim().is_empty() {
-            format!("Esperando archivo ({})", self.default_theme_label)
-        } else {
-            "Esperando archivo (ruta personalizada)".to_string()
+        let ext_status = match &self.noctalia_feedback {
+            Some(Err(err)) => format!("Noctalia: {err}"),
+            Some(Ok(())) if self.external_theme.is_none() => {
+                "Conectado a Noctalia; aplicando paleta…".to_string()
+            }
+            _ if !ext_active => "Desactivado (usando tema de la app)".to_string(),
+            _ if self.external_theme.is_some() => {
+                "Activo (aplicando theme.toml en vivo)".to_string()
+            }
+            _ if self.noctalia_status == noctalia::Status::Registered => {
+                "Conectado a Noctalia · esperando paleta".to_string()
+            }
+            _ if self.config.external_theme_path.trim().is_empty() => {
+                format!("Esperando archivo ({})", self.default_theme_label)
+            }
+            _ => "Esperando archivo (ruta personalizada)".to_string(),
         };
 
-        let ext_section = column![
+        let mut ext_section = column![
             row![
                 text("Tema externo en vivo").size(12).color(self.palette.text_muted),
                 space::horizontal(),
@@ -1407,13 +1482,37 @@ impl NotaState {
             ]
             .align_y(Alignment::Center),
             text(ext_status).size(11).color(self.palette.accent_opaque),
-            text_input(&self.theme_path_placeholder, &self.config.external_theme_path)
-            .on_input(Message::SettingsExternalPathChanged)
-            .padding(Padding::from([6, 10]))
-            .size(12)
-            .style(theme::text_input_style(self.palette)),
         ]
         .spacing(6);
+
+        if self.noctalia_status == noctalia::Status::NotRegistered
+            && self.noctalia_home.is_some()
+        {
+            let label = if self.noctalia_connecting {
+                "Conectando…"
+            } else {
+                "Conectar con Noctalia"
+            };
+            let mut connect_button = button(text(label).size(12))
+                .padding(Padding::from([4, 10]))
+                .style(theme::chip_button_style(self.palette, false));
+            if !self.noctalia_connecting {
+                connect_button = connect_button.on_press(Message::SettingsNoctaliaConnect);
+            }
+            ext_section = ext_section.push(
+                row![space::horizontal(), connect_button]
+                    .width(Length::Fill)
+                    .align_y(Alignment::Center),
+            );
+        }
+
+        let ext_section = ext_section.push(
+            text_input(&self.theme_path_placeholder, &self.config.external_theme_path)
+                .on_input(Message::SettingsExternalPathChanged)
+                .padding(Padding::from([6, 10]))
+                .size(12)
+                .style(theme::text_input_style(self.palette)),
+        );
 
         let body = scrollable(
             column![

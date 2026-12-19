@@ -5,6 +5,7 @@ mod autosave;
 mod config;
 mod files;
 mod markdown;
+mod noctalia;
 mod spell;
 mod syntax;
 mod theme;

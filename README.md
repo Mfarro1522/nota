@@ -105,12 +105,26 @@ color4 #ffb68d        # acento si no hay `accent`
 
 ### Sincronizar con Noctalia (como Strata y Alacritty)
 
+Si instalaste `nota` con **Gear Lever** (sin ejecutar `scripts/install.sh`), no hace falta lanzar ningún script: abre **Archivo → Configuración...** (`Ctrl+,`), en la sección **Tema externo en vivo** pulsa **Conectar con Noctalia** y `nota` registra la plantilla por ti. El botón solo aparece cuando Noctalia está configurado pero la plantilla aún no está registrada; al pulsarlo se crea `~/.config/noctalia/templates/nota-colors.toml`, se añade `[theme.templates.user.nota]` al final de `~/.config/noctalia/config.toml` (formato actual de Noctalia; si solo existe el antiguo `templates.toml`, se usa ese) con una copia de seguridad previa `config.toml.bak-nota-<timestamp>` y se ejecuta `noctalia msg templates-apply` en segundo plano. No se modifica la configuración de Noctalia al arrancar: solo al pulsar el botón.
+
+El estado se muestra en esa misma sección: «Conectado a Noctalia; aplicando paleta…», «Conectado a Noctalia · esperando paleta» o el error correspondiente. Con `NOTA_CONFIG_DIR` definida (instancia aislada de desarrollo) el botón no se ofrece, para no tocar la configuración real de Noctalia.
+
+También puedes hacerlo desde la terminal (equivale al botón y es idempotente):
+
 ```bash
 nota-sync-theme                  # instalado por scripts/install.sh
 scripts/sync-theme-noctalia.sh   # lo mismo, desde el proyecto
 ```
 
-Registra una plantilla (`~/.config/noctalia/templates/nota-colors.toml`) en `~/.config/noctalia/templates.toml` (con copia de seguridad previa) para que Noctalia reescriba `~/.config/nota/theme.toml` en cada cambio de wallpaper o de modo claro/oscuro, y lo genera al momento con `noctalia msg templates-apply`. Se puede ejecutar varias veces sin duplicar nada.
+El script registra la plantilla de la misma forma en `config.toml` (o `templates.toml` si es la única que existe), con copia de seguridad previa y sin duplicar la sección si ya estaba, y genera `~/.config/nota/theme.toml` al momento con `noctalia msg templates-apply`.
+
+La sección añadida queda así (Noctalia reescribe `theme.toml` en cada cambio de wallpaper o de modo claro/oscuro):
+
+```toml
+[theme.templates.user.nota]
+input_path = "$XDG_CONFIG_HOME/noctalia/templates/nota-colors.toml"
+output_path = "$XDG_CONFIG_HOME/nota/theme.toml"
+```
 
 También puedes activar/desactivar esta sincronización o cambiar la ruta desde **Archivo → Configuración...** (`Ctrl+,`).
 
