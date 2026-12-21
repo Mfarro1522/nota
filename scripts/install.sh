@@ -34,7 +34,7 @@ else
     ln -sfn "$TARGET" "$BIN_LINK"
 fi
 
-sed -e "s|^Exec=.*|Exec=$TARGET %F|" \
+sed -e "s|^Exec=.*|Exec=$TARGET %f|" \
     -e "/^Exec=/a TryExec=$TARGET" \
     "$ROOT/packaging/nota.desktop" > "$DESKTOP"
 chmod 644 "$DESKTOP"

@@ -7,6 +7,7 @@ use crate::config::{
 };
 use crate::files::{self, DetectedEncoding, LineEnding};
 use crate::markdown as md_preview;
+use crate::mime_assoc::{self, CategoryState, MimeCategory};
 use crate::noctalia;
 use crate::spell::{self, SpellDict, SpellSettings};
 use crate::syntax::{self, EditorHighlighter};
@@ -177,6 +178,10 @@ pub enum Message {
     SettingsToggleAutoFormatMarkdown,
     SettingsNoctaliaConnect,
     SettingsNoctaliaConnected(Result<(), String>),
+    SettingsMimeSetAll,
+    SettingsMimeClearAll,
+    SettingsMimeToggleCategory(MimeCategory),
+    SettingsMimeUpdated(Result<(mime_assoc::Status, String), String>),
     SettingsReset,
     SettingsSave,
     SettingsCancel,
@@ -268,6 +273,11 @@ pub struct NotaState {
     noctalia_status: noctalia::Status,
     noctalia_connecting: bool,
     noctalia_feedback: Option<Result<(), String>>,
+    /// Entorno XDG para gestionar asociaciones MIME (`None` con `NOTA_CONFIG_DIR`).
+    mime_env: Option<mime_assoc::Environment>,
+    mime_status: mime_assoc::Status,
+    mime_busy: bool,
+    mime_feedback: Option<Result<String, String>>,
     pending_draft_at: Option<Instant>,
     window_id: Option<window::Id>,
     modifiers: keyboard::Modifiers,
@@ -364,6 +374,10 @@ impl NotaState {
         let noctalia_status = noctalia_home
             .as_deref()
             .map_or(noctalia::Status::NoNoctalia, noctalia::detect);
+        let mime_env = mime_assoc::Environment::from_system();
+        let mime_status = mime_env
+            .as_ref()
+            .map_or_else(mime_assoc::Status::default, mime_assoc::detect);
 
         let mut state = Self {
             config,
@@ -393,6 +407,10 @@ impl NotaState {
             noctalia_status,
             noctalia_connecting: false,
             noctalia_feedback: None,
+            mime_env,
+            mime_status,
+            mime_busy: false,
+            mime_feedback: None,
             pending_draft_at: None,
             window_id: None,
             modifiers: keyboard::Modifiers::default(),
@@ -558,6 +576,10 @@ impl NotaState {
                     if let Some(home) = &self.noctalia_home {
                         self.noctalia_status = noctalia::detect(home);
                     }
+                    self.mime_feedback = None;
+                    if let Some(env) = &self.mime_env {
+                        self.mime_status = mime_assoc::detect(env);
+                    }
                 }
                 Task::none()
             }
@@ -656,6 +678,92 @@ impl NotaState {
                     }
                     Err(err) => {
                         self.noctalia_feedback = Some(Err(err));
+                    }
+                }
+                Task::none()
+            }
+            Message::SettingsMimeSetAll => {
+                if self.mime_busy {
+                    return Task::none();
+                }
+                let Some(env) = self.mime_env.clone() else {
+                    return Task::none();
+                };
+                self.mime_busy = true;
+                self.mime_feedback = None;
+                Task::perform(
+                    async move {
+                        mime_assoc::set_default(&env, mime_assoc::all_categories()).map(|status| {
+                            (
+                                status,
+                                "nota establecida como predeterminada".to_string(),
+                            )
+                        })
+                    },
+                    Message::SettingsMimeUpdated,
+                )
+            }
+            Message::SettingsMimeClearAll => {
+                if self.mime_busy {
+                    return Task::none();
+                }
+                let Some(env) = self.mime_env.clone() else {
+                    return Task::none();
+                };
+                self.mime_busy = true;
+                self.mime_feedback = None;
+                Task::perform(
+                    async move {
+                        mime_assoc::unset_default(&env, mime_assoc::all_categories()).map(
+                            |status| {
+                                (
+                                    status,
+                                    "Asociaciones predeterminadas quitadas".to_string(),
+                                )
+                            },
+                        )
+                    },
+                    Message::SettingsMimeUpdated,
+                )
+            }
+            Message::SettingsMimeToggleCategory(category) => {
+                if self.mime_busy {
+                    return Task::none();
+                }
+                let Some(env) = self.mime_env.clone() else {
+                    return Task::none();
+                };
+                let remove = self.mime_status.state_for(category) == CategoryState::All;
+                let label = mime_assoc::label_for(category);
+                self.mime_busy = true;
+                self.mime_feedback = None;
+                Task::perform(
+                    async move {
+                        if remove {
+                            mime_assoc::unset_default(&env, &[category]).map(|status| {
+                                (status, format!("Quitada de {label}"))
+                            })
+                        } else {
+                            mime_assoc::set_default(&env, &[category]).map(|status| {
+                                (status, format!("Predeterminada para {label}"))
+                            })
+                        }
+                    },
+                    Message::SettingsMimeUpdated,
+                )
+            }
+            Message::SettingsMimeUpdated(result) => {
+                self.mime_busy = false;
+                match result {
+                    Ok((status, msg)) => {
+                        self.mime_status = status;
+                        self.mime_feedback = Some(Ok(msg));
+                    }
+                    Err(err) => {
+                        self.mime_feedback = Some(Err(err));
+                        if let Some(env) = &self.mime_env {
+                            self.mime_status = mime_assoc::detect(env);
+                        }
                     }
                 }
                 Task::none()
@@ -990,17 +1098,8 @@ impl NotaState {
                 };
                 self.config.theme_mode = next_mode;
                 self.refresh_appearance();
-                match config::save_config(&self.config) {
-                    Ok(()) => {
-                        self.status_message = Some(match next_mode {
-                            ThemeMode::Light => "Tema claro".to_string(),
-                            ThemeMode::Dark => "Tema oscuro".to_string(),
-                            ThemeMode::Auto => "Tema automático".to_string(),
-                        });
-                    }
-                    Err(err) => {
-                        self.status_message = Some(err);
-                    }
+                if let Err(err) = config::save_config(&self.config) {
+                    self.status_message = Some(err);
                 }
                 self.focus_editor()
             }
@@ -1585,9 +1684,92 @@ impl NotaState {
         ]
         .align_y(Alignment::Center);
 
+        let mime_enabled = !self.mime_busy && self.mime_env.is_some();
+        let (mime_status_text, mime_status_color) = match &self.mime_feedback {
+            Some(Ok(msg)) => (msg.clone(), self.palette.accent_opaque),
+            Some(Err(err)) => (err.clone(), self.palette.danger),
+            None if self.mime_env.is_none() => (
+                "Desactivado en instancia aislada (NOTA_CONFIG_DIR)".to_string(),
+                self.palette.text_muted,
+            ),
+            None if self.mime_status.all_default() => (
+                "Predeterminada para todos los formatos compatibles".to_string(),
+                self.palette.accent_opaque,
+            ),
+            None if self.mime_status.active_count() > 0 => (
+                format!(
+                    "Predeterminada para {} de 4 categorías",
+                    self.mime_status.active_count()
+                ),
+                self.palette.accent_opaque,
+            ),
+            None if self.mime_status.any_default() => (
+                "Predeterminada parcialmente".to_string(),
+                self.palette.accent_opaque,
+            ),
+            None => (
+                "No es la aplicación predeterminada".to_string(),
+                self.palette.text_muted,
+            ),
+        };
+
+        let mut mime_header = row![
+            text("Aplicación predeterminada")
+                .size(12)
+                .color(self.palette.text_muted),
+            space::horizontal(),
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center);
+
+        if !self.mime_status.all_default() {
+            let mut set_all_btn = button(text("Usar para todos").size(12))
+                .padding(Padding::from([4, 10]))
+                .style(theme::chip_button_style(self.palette, false));
+            if mime_enabled {
+                set_all_btn = set_all_btn.on_press(Message::SettingsMimeSetAll);
+            }
+            mime_header = mime_header.push(set_all_btn);
+        }
+
+        if self.mime_status.any_default() {
+            let mut clear_btn = button(text("Quitar").size(12))
+                .padding(Padding::from([4, 10]))
+                .style(theme::chip_button_style(self.palette, false));
+            if mime_enabled {
+                clear_btn = clear_btn.on_press(Message::SettingsMimeClearAll);
+            }
+            mime_header = mime_header.push(clear_btn);
+        }
+
+        let mime_grid = column![
+            row![
+                self.settings_mime_chip(MimeCategory::Text, mime_enabled),
+                self.settings_mime_chip(MimeCategory::Data, mime_enabled),
+            ]
+            .spacing(6)
+            .width(Length::Fill),
+            row![
+                self.settings_mime_chip(MimeCategory::Code, mime_enabled),
+                self.settings_mime_chip(MimeCategory::Web, mime_enabled),
+            ]
+            .spacing(6)
+            .width(Length::Fill),
+        ]
+        .spacing(6);
+
+        let mime_section = column![
+            mime_header,
+            text(mime_status_text).size(11).color(mime_status_color),
+            mime_grid,
+        ]
+        .spacing(6);
+
         let body = scrollable(
             column![
                 markdown_row,
+                rule::horizontal(1),
+                mime_section,
                 rule::horizontal(1),
                 ext_section,
                 rule::horizontal(1),
@@ -1692,6 +1874,23 @@ impl NotaState {
             .style(theme::chip_button_style(self.palette, selected))
             .on_press(Message::SettingsFontChanged(name.to_string()))
             .into()
+    }
+
+    fn settings_mime_chip(&self, category: MimeCategory, enabled: bool) -> Element<'_, Message> {
+        let state = self.mime_status.state_for(category);
+        let selected = state == CategoryState::All;
+        let label = match state {
+            CategoryState::Partial => format!("{} (parcial)", mime_assoc::label_for(category)),
+            _ => mime_assoc::label_for(category).to_string(),
+        };
+        let mut chip = button(text(label).size(12))
+            .width(Length::Fill)
+            .padding(Padding::from([5, 10]))
+            .style(theme::chip_button_style(self.palette, selected));
+        if enabled {
+            chip = chip.on_press(Message::SettingsMimeToggleCategory(category));
+        }
+        chip.into()
     }
 
     fn settings_color_field<'a>(
@@ -2608,16 +2807,17 @@ mod tests {
         let _ = std::fs::remove_file(&cfg_path);
 
         let mut state = untitled_state_with("");
+        let initial_status = state.status_message.clone();
         state.system_theme_is_dark = Some(true);
         state.refresh_appearance();
         assert!(state.palette.is_dark);
         assert_eq!(state.config.theme_mode, ThemeMode::Auto);
 
-        // Al pulsar pasa a claro y guarda en config.toml.
+        // Al pulsar pasa a claro y guarda en config.toml sin mostrar aviso en la barra.
         let _ = state.update(Message::ToggleThemeMode);
         assert_eq!(state.config.theme_mode, ThemeMode::Light);
         assert!(!state.palette.is_dark);
-        assert_eq!(state.status_message.as_deref(), Some("Tema claro"));
+        assert_eq!(state.status_message, initial_status);
 
         // Al recargar la config en una nueva instancia, se mantiene claro aunque el sistema sea oscuro.
         let (reloaded_cfg, warn) = config::load_or_create_at(&cfg_path);
@@ -2639,11 +2839,12 @@ mod tests {
         reopened.refresh_appearance();
         assert!(!reopened.palette.is_dark);
 
-        // Pulsar de nuevo vuelve a oscuro y persiste.
+        // Pulsar de nuevo vuelve a oscuro y persiste sin mostrar aviso en la barra.
+        let reopened_status = reopened.status_message.clone();
         let _ = reopened.update(Message::ToggleThemeMode);
         assert_eq!(reopened.config.theme_mode, ThemeMode::Dark);
         assert!(reopened.palette.is_dark);
-        assert_eq!(reopened.status_message.as_deref(), Some("Tema oscuro"));
+        assert_eq!(reopened.status_message, reopened_status);
 
         let (final_cfg, _) = config::load_or_create_at(&cfg_path);
         assert_eq!(final_cfg.theme_mode, ThemeMode::Dark);
