@@ -26,7 +26,7 @@ fn main() -> iced::Result {
     )
     .title(NotaState::title)
     .subscription(NotaState::subscription)
-    .theme(Theme::TokyoNight)
+    .theme(NotaState::iced_theme)
     .style(|state: &NotaState, _theme: &Theme| iced::theme::Style {
         background_color: Color::TRANSPARENT,
         text_color: state.text_color(),

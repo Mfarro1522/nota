@@ -389,7 +389,7 @@ mod tests {
     }
 
     fn rust_settings(dict: Option<SpellDict>) -> Settings {
-        let palette = Palette::from_effective(&Config::default(), None);
+        let palette = Palette::from_effective(&Config::default(), None, None);
         Settings::new(
             Some(Grammar("Rust")),
             palette,
@@ -405,7 +405,7 @@ mod tests {
     fn restores_multiline_scope_after_an_incremental_edit() {
         let settings = rust_settings(None);
         let mut highlighter = EditorHighlighter::new(&settings);
-        let comment = SyntaxColors::new(Palette::from_effective(&Config::default(), None)).comment;
+        let comment = SyntaxColors::new(Palette::from_effective(&Config::default(), None, None)).comment;
         highlighter.highlight_line("/* comentario");
         for _ in 1..2 * LINES_PER_CHECKPOINT {
             highlighter.highlight_line("sigue el comentario");

@@ -2,7 +2,8 @@
 
 use crate::autosave;
 use crate::config::{
-    self, Config, ExternalTheme, ExternalThemePoll, FileSignature, ThemePreset, THEME_PRESETS,
+    self, Config, ExternalTheme, ExternalThemePoll, FileSignature, ThemeMode, ThemePreset,
+    THEME_PRESETS,
 };
 use crate::files::{self, DetectedEncoding, LineEnding};
 use crate::markdown as md_preview;
@@ -207,6 +208,8 @@ pub enum Message {
     SpellLoaded(Result<SpellDict, String>),
     SpellSuggested(String, Vec<String>),
     ToggleMarkdown,
+    ToggleThemeMode,
+    SystemThemeChanged(iced::theme::Mode),
     Noop,
 }
 
@@ -258,6 +261,8 @@ pub struct NotaState {
     settings_backup: Option<Config>,
     external_theme: Option<ExternalTheme>,
     external_theme_sig: Option<FileSignature>,
+    /// Polaridad reportada por el escritorio (`None` si aún no se conoce).
+    system_theme_is_dark: Option<bool>,
     /// Directorio de configuración de Noctalia donde registrar la plantilla (`None` con `NOTA_CONFIG_DIR`).
     noctalia_home: Option<PathBuf>,
     noctalia_status: noctalia::Status,
@@ -294,7 +299,7 @@ impl NotaState {
         } else {
             None
         };
-        let palette = Palette::from_effective(&config, effective_ext);
+        let palette = Palette::from_effective(&config, effective_ext, None);
         let font = theme::resolve_font(
             effective_ext
                 .and_then(|t| t.font.as_deref())
@@ -383,6 +388,7 @@ impl NotaState {
             settings_backup: None,
             external_theme,
             external_theme_sig,
+            system_theme_is_dark: None,
             noctalia_home,
             noctalia_status,
             noctalia_connecting: false,
@@ -427,6 +433,7 @@ impl NotaState {
             window::close_requests().map(Message::WindowCloseRequested),
             event::listen().map(Message::WindowEvent),
             event::listen_with(raw_input_event),
+            iced::system::theme_changes().map(Message::SystemThemeChanged),
         ];
 
         if self.pending_draft_at.is_some() && self.current_path.is_none() {
@@ -450,6 +457,7 @@ impl NotaState {
             Message::WindowIdResolved(id) => {
                 if self.window_id.is_none() {
                     self.window_id = id;
+                    return iced::system::theme().map(Message::SystemThemeChanged);
                 }
                 Task::none()
             }
@@ -971,6 +979,43 @@ impl NotaState {
                 }
                 self.focus_editor()
             }
+            Message::ToggleThemeMode => {
+                if self.modal_open() {
+                    return Task::none();
+                }
+                let next_mode = if self.palette.is_dark {
+                    ThemeMode::Light
+                } else {
+                    ThemeMode::Dark
+                };
+                self.config.theme_mode = next_mode;
+                self.refresh_appearance();
+                match config::save_config(&self.config) {
+                    Ok(()) => {
+                        self.status_message = Some(match next_mode {
+                            ThemeMode::Light => "Tema claro".to_string(),
+                            ThemeMode::Dark => "Tema oscuro".to_string(),
+                            ThemeMode::Auto => "Tema automático".to_string(),
+                        });
+                    }
+                    Err(err) => {
+                        self.status_message = Some(err);
+                    }
+                }
+                self.focus_editor()
+            }
+            Message::SystemThemeChanged(mode) => {
+                let is_dark = match mode {
+                    iced::theme::Mode::Dark => Some(true),
+                    iced::theme::Mode::Light => Some(false),
+                    iced::theme::Mode::None => None,
+                };
+                if self.system_theme_is_dark != is_dark {
+                    self.system_theme_is_dark = is_dark;
+                    self.refresh_appearance();
+                }
+                Task::none()
+            }
             Message::Noop => Task::none(),
         }
     }
@@ -1204,9 +1249,14 @@ impl NotaState {
             self.line_count, self.word_count
         );
 
-        let mut bar_row = row![text(left_info).size(12).color(self.palette.text_muted)]
-            .align_y(Alignment::Center)
-            .width(Length::Fill);
+        let theme_btn = theme::theme_toggle_button(self.palette, Message::ToggleThemeMode);
+        let mut bar_row = row![
+            theme_btn,
+            space().width(8),
+            text(left_info).size(12).color(self.palette.text_muted),
+        ]
+        .align_y(Alignment::Center)
+        .width(Length::Fill);
 
         let show_format = self.is_markdown_document();
         let has_status = self.spell.hint.is_some() || self.status_message.is_some();
@@ -1277,7 +1327,7 @@ impl NotaState {
 
         container(bar_row)
             .width(Length::Fill)
-            .padding(Padding::from([5, 14]))
+            .padding(Padding::new(0.0).top(4.0).bottom(4.0).left(8.0).right(14.0))
             .style(theme::bar_container(self.palette))
             .into()
     }
@@ -1674,7 +1724,7 @@ impl NotaState {
         } else {
             None
         };
-        self.palette = Palette::from_effective(&self.config, ext);
+        self.palette = Palette::from_effective(&self.config, ext, self.system_theme_is_dark);
         let font_name = ext
             .and_then(|t| t.font.as_deref())
             .unwrap_or(&self.config.font);
@@ -1784,6 +1834,15 @@ impl NotaState {
     /// Color de texto opaco configurado (usado también en el estilo base de la aplicación).
     pub fn text_color(&self) -> iced::Color {
         self.palette.text_opaque
+    }
+
+    /// Tema base de `iced` acorde a la polaridad actual (scrollbars y controles nativos).
+    pub fn iced_theme(&self) -> iced::Theme {
+        if self.palette.is_dark {
+            iced::Theme::TokyoNight
+        } else {
+            iced::Theme::Light
+        }
     }
 
     fn modal_open(&self) -> bool {
@@ -2537,5 +2596,57 @@ mod tests {
         let _ = state.update(Message::SpellToggle);
         assert!(!state.spell.enabled);
         assert!(state.spell.hint.is_none());
+    }
+
+    #[test]
+    fn toggle_theme_mode_persists_and_adapts_external_palette() {
+        assert!(
+            std::env::var_os(config::CONFIG_DIR_ENV).is_some(),
+            "cargo test debe definir NOTA_CONFIG_DIR para no tocar la config real"
+        );
+        let cfg_path = config::config_path().expect("ruta de config");
+        let _ = std::fs::remove_file(&cfg_path);
+
+        let mut state = untitled_state_with("");
+        state.system_theme_is_dark = Some(true);
+        state.refresh_appearance();
+        assert!(state.palette.is_dark);
+        assert_eq!(state.config.theme_mode, ThemeMode::Auto);
+
+        // Al pulsar pasa a claro y guarda en config.toml.
+        let _ = state.update(Message::ToggleThemeMode);
+        assert_eq!(state.config.theme_mode, ThemeMode::Light);
+        assert!(!state.palette.is_dark);
+        assert_eq!(state.status_message.as_deref(), Some("Tema claro"));
+
+        // Al recargar la config en una nueva instancia, se mantiene claro aunque el sistema sea oscuro.
+        let (reloaded_cfg, warn) = config::load_or_create_at(&cfg_path);
+        assert!(warn.is_none());
+        assert_eq!(reloaded_cfg.theme_mode, ThemeMode::Light);
+
+        let (mut reopened, _) = NotaState::boot(reloaded_cfg, None, None);
+        let _ = reopened.update(Message::SystemThemeChanged(iced::theme::Mode::Dark));
+        assert!(!reopened.palette.is_dark);
+
+        // Si cambia la paleta externa, adopta los nuevos colores pero mantiene la elección clara.
+        reopened.external_theme = Some(ExternalTheme {
+            background: Some("#101b14".to_string()),
+            text: Some("#d6e7dc".to_string()),
+            accent: Some("#4ade80".to_string()),
+            bar: Some("#0c140f".to_string()),
+            ..ExternalTheme::default()
+        });
+        reopened.refresh_appearance();
+        assert!(!reopened.palette.is_dark);
+
+        // Pulsar de nuevo vuelve a oscuro y persiste.
+        let _ = reopened.update(Message::ToggleThemeMode);
+        assert_eq!(reopened.config.theme_mode, ThemeMode::Dark);
+        assert!(reopened.palette.is_dark);
+        assert_eq!(reopened.status_message.as_deref(), Some("Tema oscuro"));
+
+        let (final_cfg, _) = config::load_or_create_at(&cfg_path);
+        assert_eq!(final_cfg.theme_mode, ThemeMode::Dark);
+        let _ = std::fs::remove_file(&cfg_path);
     }
 }

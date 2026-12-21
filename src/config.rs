@@ -96,6 +96,16 @@ impl Default for ThemeColors {
     }
 }
 
+/// Polaridad de color elegida por el usuario (`auto` sigue el tema activo/sistema).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum ThemeMode {
+    #[default]
+    Auto,
+    Light,
+    Dark,
+}
+
 /// Configuración principal leída desde `~/.config/nota/config.toml`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
@@ -106,6 +116,7 @@ pub struct Config {
     pub follow_external_theme: bool,
     pub external_theme_path: String,
     pub auto_format_markdown: bool,
+    pub theme_mode: ThemeMode,
     pub colors: ThemeColors,
 }
 
@@ -118,6 +129,7 @@ impl Default for Config {
             follow_external_theme: true,
             external_theme_path: String::new(),
             auto_format_markdown: true,
+            theme_mode: ThemeMode::Auto,
             colors: ThemeColors::default(),
         }
     }
@@ -555,7 +567,25 @@ opacity = 0.9
         assert_eq!(cfg.font, "monospace");
         assert!((cfg.font_size - 16.0).abs() < f32::EPSILON);
         assert!(cfg.auto_format_markdown);
+        assert_eq!(cfg.theme_mode, ThemeMode::Auto);
         assert_eq!(cfg.colors, ThemeColors::default());
+    }
+
+    #[test]
+    fn theme_mode_roundtrips_and_defaults_to_auto() {
+        for (raw_mode, expected) in [
+            ("auto", ThemeMode::Auto),
+            ("light", ThemeMode::Light),
+            ("dark", ThemeMode::Dark),
+        ] {
+            let parsed = parse_config_str(&format!("theme_mode = \"{raw_mode}\"\n"))
+                .expect("valid theme_mode");
+            assert_eq!(parsed.theme_mode, expected);
+
+            let serialized = toml::to_string_pretty(&parsed).expect("serialize config");
+            let reparsed = parse_config_str(&serialized).expect("reparse config");
+            assert_eq!(reparsed.theme_mode, expected);
+        }
     }
 
     #[test]
